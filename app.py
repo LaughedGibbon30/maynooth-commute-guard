@@ -1858,7 +1858,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (b.status === 'STALE_GPS') return '<span class="tag tag-ghost">FROZEN GPS (STALE PING)</span>';
       const distTxt = (b.distance_km !== null && b.distance_km !== undefined) ? ` ? ${b.distance_km} km away` : '';
       const lagTxt = (b.gps_eta_mins !== null && b.gps_eta_mins !== undefined && b.gps_eta_mins >= b.mins_away + 5)
-        \u2022 ` (~${b.gps_eta_mins}m by GPS)`
+        ? ` (~${b.gps_eta_mins}m by GPS)`
         : '';
       if (b.status === 'HEAVY_DELAY') return `<span class="tag tag-delay">+${b.delay_mins}m LATE${distTxt}${lagTxt}</span>`;
       if (b.status === 'GPS_LIVE') {
@@ -1869,10 +1869,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function flowBadge(b) {
-      if (b.pickup_type === '1') return '<span class="tag tag-sched">INBOUND \u2022 DROP-OFF ONLY</span>';
-      if (b.drop_off_type === '1') return '<span class="tag tag-hist">OUTBOUND \u2022 PICK-UP ONLY</span>';
-      if (b.maynooth_flow === 'OUTBOUND') return '<span class="tag tag-hist">OUTBOUND \u2022 LEAVING MAYNOOTH</span>';
-      if (b.maynooth_flow === 'INBOUND') return '<span class="tag tag-sched">INBOUND \u2022 TO MAYNOOTH</span>';
+      if (b.pickup_type === '1') return '<span class="tag tag-sched">INBOUND • DROP-OFF ONLY</span>';
+      if (b.drop_off_type === '1') return '<span class="tag tag-hist">OUTBOUND • PICK-UP ONLY</span>';
+      if (b.maynooth_flow === 'OUTBOUND') return '<span class="tag tag-hist">OUTBOUND • LEAVING MAYNOOTH</span>';
+      if (b.maynooth_flow === 'INBOUND') return '<span class="tag tag-sched">INBOUND • TO MAYNOOTH</span>';
       return '<span class="tag tag-sched">THROUGH ROUTE</span>';
     }
 
@@ -1928,7 +1928,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="bar-row">
             <div class="bar-head">
               <strong>Route ${r.route}</strong>
-              <span class="sub">${r.ghosts} ghost (${r.ghost_rate_pct}%) \u2022 ${r.delays} delay \u2022 ${r.otp_pct}% OTP (${r.evaluated} trips)</span>
+              <span class="sub">${r.ghosts} ghost (${r.ghost_rate_pct}%) • ${r.delays} delay • ${r.otp_pct}% OTP (${r.evaluated} trips)</span>
             </div>
             <div class="bar-track">
               <div class="bar-ghost" style="width:${gPct}%"></div>
@@ -1946,7 +1946,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="bar-row">
             <div class="bar-head">
               <strong>${o.operator}</strong>
-              <span class="sub">${o.ghosts} ghost/cancel \u2022 ${o.delays} heavy delays</span>
+              <span class="sub">${o.ghosts} ghost/cancel • ${o.delays} heavy delays</span>
             </div>
             <div class="bar-track">
               <div class="bar-ghost" style="width:${gPct}%"></div>
@@ -2033,9 +2033,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         pill = 'CONNECTION AT RISK';
         meta = `Route ${riskyTransfer.route} to Train`;
         const reason = riskyTransfer.status === 'CANCELED'
-          \u2022 'officially canceled'
+          ? 'officially canceled'
           : (ghostStatuses.includes(riskyTransfer.status)
-              \u2022 'flagged high ghost risk (no live GPS)'
+              ? 'flagged high ghost risk (no live GPS)'
               : `running +${Math.round(riskyTransfer.delay_mins || 0)} min late`);
         const backupTxt = ta.backup_train ? ` Next safe option: ${ta.backup_train}.` : '';
         msg = `Route ${riskyTransfer.route} is ${reason}. Likely to miss the ${ta.train_dep} train to ${ta.train_dest}.${backupTxt}`;
@@ -2130,7 +2130,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const totalGhosts = Number(t.silent_ghosts || 0) + Number(t.official_canceled || 0);
       if (impactEl) {
         impactEl.innerHTML = `
-          <span><strong>${t.total_evaluated || 0}</strong> trips monitored \u2022 <strong>${totalGhosts}</strong> ghost/canceled buses caught</span>
+          <span><strong>${t.total_evaluated || 0}</strong> trips monitored • <strong>${totalGhosts}</strong> ghost/canceled buses caught</span>
           <span style="color:#86efac;font-weight:700">${t.crowd_total || 0} student verifications</span>
         `;
       }
@@ -2222,10 +2222,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         } else if (delayRounded >= 2) {
           const delayColor = delayRounded >= 8 ? 'var(--red)' : 'var(--amber)';
           const minsTxt = b.mins_away <= 0 ? 'Due' : `${b.mins_away}m`;
-          etaHtml = `<div class="eta-mins" style="color:${delayColor}">+${delayRounded} min</div><div class="eta-clock">Pred ${b.pred_time} (${minsTxt}) \u2022 Sched ${b.sched_time}</div>`;
+          etaHtml = `<div class="eta-mins" style="color:${delayColor}">+${delayRounded} min</div><div class="eta-clock">Pred ${b.pred_time} (${minsTxt}) • Sched ${b.sched_time}</div>`;
         } else {
           const minsTxt = b.mins_away <= 0 ? 'Due now' : `in ${b.mins_away} min`;
-          etaHtml = `<div class="eta-mins">Pred ${b.pred_time}</div><div class="eta-clock">${minsTxt} \u2022 Sched ${b.sched_time}</div>`;
+          etaHtml = `<div class="eta-mins">Pred ${b.pred_time}</div><div class="eta-clock">${minsTxt} • Sched ${b.sched_time}</div>`;
         }
 
         const transferHtml = b.transfer_alert
@@ -2239,7 +2239,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const compareHtml = buildTfiComparison(b);
         const distInfo = (b.distance_km !== null && b.distance_km !== undefined) ? `${b.distance_km} km from stop` : 'Distance unavailable';
         const histInfo = (b.history && (b.history.ghosts > 0 || b.history.delays > 0))
-          \u2022 `${b.history.ghosts} logged ghosts, ${b.history.delays} delays`
+          ? `${b.history.ghosts} logged ghosts, ${b.history.delays} delays`
           : 'No prior disruptions logged';
 
         const relMap = getRouteReliabilityMap();
@@ -2270,7 +2270,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <div class="route-badge">${b.route}</div>
               <div class="bus-info">
                 <div class="bus-head">${b.headsign || 'Maynooth Service'}</div>
-                <div class="bus-stop">${b.stop_name} \u2022 <strong>${b.operator}</strong>${relInlineHtml}</div>
+                <div class="bus-stop">${b.stop_name} • <strong>${b.operator}</strong>${relInlineHtml}</div>
               </div>
               <div class="eta">${etaHtml}</div>
             </div>
@@ -2283,7 +2283,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <summary>Telemetry & historical details</summary>
               <div class="card-details-body">
                 <div><strong>Direction:</strong> ${b.maynooth_flow || 'THROUGH'} (${isTerminating ? 'Drop-off / Terminates here' : 'Boarding stop'})</div>
-                <div><strong>Live Telemetry:</strong> ${distInfo} \u2022 Scheduled ${b.sched_time}</div>
+                <div><strong>Live Telemetry:</strong> ${distInfo} • Scheduled ${b.sched_time}</div>
                 <div><strong>Route History:</strong> ${histInfo}</div>
               </div>
             </details>
@@ -2307,7 +2307,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         finalHtml = '<div class="sub">No boardable buses scheduled in the next 75 minutes for this filter.</div>';
       }
       if (terminatingBuses.length > 0) {
-        finalHtml += `<div class="term-divider">Arriving Only \u2022 Terminates Here (Cannot Board)</div>`;
+        finalHtml += `<div class="term-divider">Arriving Only • Terminates Here (Cannot Board)</div>`;
         finalHtml += terminatingBuses.map(b => renderBusCard(b, true)).join('');
       }
       busesBox.innerHTML = finalHtml;
@@ -2408,7 +2408,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const strip = document.getElementById('mapStatusStrip');
       if (!strip || !b) return;
       const etaPhrase = b.status === 'CANCELED'
-        \u2022 'Canceled'
+        ? 'Canceled'
         : (b.mins_away <= 0 ? `Due at ${b.stop_name}` : `Arrives ${b.stop_name} in ${b.mins_away} min (Pred ${b.pred_time})`);
       strip.innerHTML = `<strong>Route ${b.route}</strong> ? ${b.headsign} ? <strong>${etaPhrase}</strong><div style="color:#94a3b8;margin-top:2px">${b.diagnostic || ''}</div>`;
       strip.style.display = 'block';
@@ -2551,13 +2551,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
 
         const etaShort = b.status === 'CANCELED'
-          \u2022 'Canceled'
+          ? 'Canceled'
           : (b.mins_away <= 0 ? `Due at ${b.stop_name}` : `Arrives ${b.stop_name} in ${b.mins_away}m`);
         const delayShort = delayVal >= 2 ? ` (+${Math.round(delayVal)}m)` : '';
 
         const popupHtml = `
           <div>
-            <strong>${b.route}</strong> \u2022 ${b.headsign || 'Maynooth'}<br>
+            <strong>${b.route}</strong> • ${b.headsign || 'Maynooth'}<br>
             <span style="color:#93c5fd;font-weight:600">${etaShort}${delayShort}</span>
           </div>
         `;
