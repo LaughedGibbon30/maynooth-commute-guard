@@ -1856,9 +1856,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (b.status === 'SILENT_GHOST_RISK') return '<span class="tag tag-ghost">SILENT GHOST RISK (NO GPS)</span>';
       if (b.status === 'STALLED_GHOST') return '<span class="tag tag-ghost">STALLED / PHANTOM ETA</span>';
       if (b.status === 'STALE_GPS') return '<span class="tag tag-ghost">FROZEN GPS (STALE PING)</span>';
-      const distTxt = (b.distance_km !== null && b.distance_km !== undefined) ? ` \u2022 ${b.distance_km} km away` : '';
+      const distTxt = (b.distance_km !== null && b.distance_km !== undefined) ? ` ? ${b.distance_km} km away` : '';
       const lagTxt = (b.gps_eta_mins !== null && b.gps_eta_mins !== undefined && b.gps_eta_mins >= b.mins_away + 5)
-        ? ` (~${b.gps_eta_mins}m by GPS)`
+        \u2022 ` (~${b.gps_eta_mins}m by GPS)`
         : '';
       if (b.status === 'HEAVY_DELAY') return `<span class="tag tag-delay">+${b.delay_mins}m LATE${distTxt}${lagTxt}</span>`;
       if (b.status === 'GPS_LIVE') {
@@ -1899,15 +1899,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const highStatuses = ['CANCELED', 'SILENT_GHOST_RISK', 'CROWD_CONFIRMED_GHOST', 'STALE_GPS', 'STALLED_GHOST'];
       const delayMins = Math.round(Number(b.delay_mins || 0));
       if (b.status === 'CANCELED') {
-        return `<div class="tfi-compare"><strong>TFI Timetable:</strong> ${b.sched_time} \u2022 <strong>Guard:</strong> Officially canceled in live feed</div>`;
+        return `<div class="tfi-compare"><strong>TFI Timetable:</strong> ${b.sched_time} ? <strong>Guard:</strong> Officially canceled in live feed</div>`;
       }
       if (highStatuses.includes(b.status)) {
         const tfiClaim = b.mins_away <= 1 ? 'Due' : `${b.sched_time}`;
-        return `<div class="tfi-compare"><strong>TFI Shows:</strong> ${tfiClaim} \u2022 <strong>Guard:</strong> High ghost risk (no active GPS ping)</div>`;
+        return `<div class="tfi-compare"><strong>TFI Shows:</strong> ${tfiClaim} ? <strong>Guard:</strong> High ghost risk (no active GPS ping)</div>`;
       }
       if (delayMins >= 3) {
         const tfiClaim = b.mins_away <= 1 ? 'Due' : `Sched ${b.sched_time}`;
-        return `<div class="tfi-compare"><strong>TFI Shows:</strong> ${tfiClaim} \u2022 <strong>Guard:</strong> Running +${delayMins} min late (Pred ${b.pred_time})</div>`;
+        return `<div class="tfi-compare"><strong>TFI Shows:</strong> ${tfiClaim} ? <strong>Guard:</strong> Running +${delayMins} min late (Pred ${b.pred_time})</div>`;
       }
       return '';
     }
@@ -2033,9 +2033,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         pill = 'CONNECTION AT RISK';
         meta = `Route ${riskyTransfer.route} to Train`;
         const reason = riskyTransfer.status === 'CANCELED'
-          ? 'officially canceled'
+          \u2022 'officially canceled'
           : (ghostStatuses.includes(riskyTransfer.status)
-              ? 'flagged high ghost risk (no live GPS)'
+              \u2022 'flagged high ghost risk (no live GPS)'
               : `running +${Math.round(riskyTransfer.delay_mins || 0)} min late`);
         const backupTxt = ta.backup_train ? ` Next safe option: ${ta.backup_train}.` : '';
         msg = `Route ${riskyTransfer.route} is ${reason}. Likely to miss the ${ta.train_dep} train to ${ta.train_dest}.${backupTxt}`;
@@ -2182,7 +2182,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="train-card ${idx === 0 ? 'train-primary' : 'train-secondary'}">
           ${idx === 0 ? '<div class="train-tag">Next Departure</div>' : ''}
           <div class="train-dest">To ${tr.destination}</div>
-          <div class="train-meta">Dep ${tr.exp_depart} \u2022 Due in <strong>${tr.due_in}m</strong> ${tr.late_mins > 0 ? `(+${tr.late_mins}m late)` : ''}</div>
+          <div class="train-meta">Dep ${tr.exp_depart} ? Due in <strong>${tr.due_in}m</strong> ${tr.late_mins > 0 ? `(+${tr.late_mins}m late)` : ''}</div>
         </div>
       `).join('') || '<div class="sub">No departing trains in window.</div>';
 
@@ -2239,7 +2239,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const compareHtml = buildTfiComparison(b);
         const distInfo = (b.distance_km !== null && b.distance_km !== undefined) ? `${b.distance_km} km from stop` : 'Distance unavailable';
         const histInfo = (b.history && (b.history.ghosts > 0 || b.history.delays > 0))
-          ? `${b.history.ghosts} logged ghosts, ${b.history.delays} delays`
+          \u2022 `${b.history.ghosts} logged ghosts, ${b.history.delays} delays`
           : 'No prior disruptions logged';
 
         const relMap = getRouteReliabilityMap();
@@ -2291,7 +2291,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="verify-row" onclick="event.stopPropagation()">
               <button class="btn btn-ok ${userVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${arrivedDisabled}
                 onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}','${b.stop_name.replace(/'/g, "")}','${b.status}','ARRIVED')">
-                ${userVote === 'ARRIVED' \u2022 'Voted Arrived' : 'Bus Arrived'} (${b.crowd.ARRIVED})
+                ${userVote === 'ARRIVED' ? 'Voted Arrived' : 'Bus Arrived'} (${b.crowd.ARRIVED})
               </button>
               <button class="btn btn-bad ${userVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${ghostDisabled}
                 onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}','${b.stop_name.replace(/'/g, "")}','${b.status}','GHOST')">
@@ -2408,9 +2408,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const strip = document.getElementById('mapStatusStrip');
       if (!strip || !b) return;
       const etaPhrase = b.status === 'CANCELED'
-        ? 'Canceled'
+        \u2022 'Canceled'
         : (b.mins_away <= 0 ? `Due at ${b.stop_name}` : `Arrives ${b.stop_name} in ${b.mins_away} min (Pred ${b.pred_time})`);
-      strip.innerHTML = `<strong>Route ${b.route}</strong> \u2022 ${b.headsign} \u2022 <strong>${etaPhrase}</strong><div style="color:#94a3b8;margin-top:2px">${b.diagnostic || ''}</div>`;
+      strip.innerHTML = `<strong>Route ${b.route}</strong> ? ${b.headsign} ? <strong>${etaPhrase}</strong><div style="color:#94a3b8;margin-top:2px">${b.diagnostic || ''}</div>`;
       strip.style.display = 'block';
     }
 
@@ -2551,7 +2551,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
 
         const etaShort = b.status === 'CANCELED'
-          ? 'Canceled'
+          \u2022 'Canceled'
           : (b.mins_away <= 0 ? `Due at ${b.stop_name}` : `Arrives ${b.stop_name} in ${b.mins_away}m`);
         const delayShort = delayVal >= 2 ? ` (+${Math.round(delayVal)}m)` : '';
 
