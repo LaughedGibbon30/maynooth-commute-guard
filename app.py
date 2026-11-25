@@ -2265,7 +2265,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         return `
-          <div class="bus-card ${isTerminating ? 'bus-terminating' : ''}" id="card-${b.trip_id}" onclick="focusBusOnMap('${b.trip_id}', false, ${b.bus_lat  ? 'null'}, ${b.bus_lon  ? 'null'})">
+          <div class="bus-card ${isTerminating ? 'bus-terminating' : ''}" id="card-${b.trip_id}" onclick="focusBusOnMap('${b.trip_id}', false, ${b.bus_lat ?? 'null'}, ${b.bus_lon ?? 'null'})">
             <div class="bus-top">
               <div class="route-badge">${b.route}</div>
               <div class="bus-info">
@@ -2278,7 +2278,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             ${compareHtml}
             ${transferHtml}
             ${backupHtml}
-            ${b.diagnostic ? `<div class="diag-box ${['CANCELED','SILENT_GHOST_RISK','CROWD_CONFIRMED_GHOST','STALE_GPS','STALLED_GHOST'].includes(b.status) ? 'diag-bad' : (['HEAVY_DELAY','GPS_FAULT_VERIFIED'].includes(b.status) ? 'diag-warn' : '')}"><strong>Diagnostic:</strong> ${b.diagnostic}${(b.bus_lat !== null && b.bus_lon !== null) ? ` <span style="color:#38bdf8;font-weight:600;cursor:pointer;text-decoration:underline" onclick="event.stopPropagation();focusBusOnMap('${b.trip_id}', true, ${b.bus_lat  ? 'null'}, ${b.bus_lon  ? 'null'})">[Locate on Map]</span>` : ''}</div>` : ''}
+            ${b.diagnostic ? `<div class="diag-box ${['CANCELED','SILENT_GHOST_RISK','CROWD_CONFIRMED_GHOST','STALE_GPS','STALLED_GHOST'].includes(b.status) ? 'diag-bad' : (['HEAVY_DELAY','GPS_FAULT_VERIFIED'].includes(b.status) ? 'diag-warn' : '')}"><strong>Diagnostic:</strong> ${b.diagnostic}${(b.bus_lat !== null && b.bus_lon !== null) ? ` <span style="color:#38bdf8;font-weight:600;cursor:pointer;text-decoration:underline" onclick="event.stopPropagation();focusBusOnMap('${b.trip_id}', true, ${b.bus_lat ?? 'null'}, ${b.bus_lon ?? 'null'})">[Locate on Map]</span>` : ''}</div>` : ''}
             <details class="card-details" onclick="event.stopPropagation()">
               <summary>Telemetry & historical details</summary>
               <div class="card-details-body">
