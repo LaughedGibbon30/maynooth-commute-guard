@@ -2352,7 +2352,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     syncMapVisibilityUI();
 
     function initCommuteMap() {
-      syncMapVisibilityUI();
       if (!mapVisible) return;
       if (commuteMap || typeof L === 'undefined') return;
       const el = document.getElementById('commuteMap');
@@ -2370,7 +2369,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function resetMapView() {
       if (!mapVisible) {
         mapVisible = true;
-        syncMapVisibilityUI();
       }
       initCommuteMap();
       if (focusLineLayer) focusLineLayer.clearLayers();
@@ -2384,7 +2382,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
     function toggleMapPanel() {
       mapVisible = !mapVisible;
-      syncMapVisibilityUI();
       if (mapVisible) {
         initCommuteMap();
         if (commuteMap) {
@@ -2433,7 +2430,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       if (!mapVisible) {
         mapVisible = true;
-        syncMapVisibilityUI();
       }
       initCommuteMap();
       if (!commuteMap) return;
