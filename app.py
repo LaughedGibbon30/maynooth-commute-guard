@@ -666,11 +666,11 @@ def get_live_snapshot(force_refresh: bool = False) -> dict:
             wait_secs = int(CACHE["cooldown_until"] - now_ts)
             if CACHE["payload"]:
                 stale = dict(CACHE["payload"])
-                stale["warning"] = f"NTA rate-limit cooldown ({wait_secs}s left) ? showing cached snapshot"
+                stale["warning"] = f"NTA rate-limit cooldown ({wait_secs}s left) • showing cached snapshot"
                 return stale
             return {
                 "updated_at": datetime.now(TZ).strftime("%H:%M:%S"),
-                "warning": f"NTA API cooling down after rate limit ? retrying in {wait_secs}s",
+                "warning": f"NTA API cooling down after rate limit • retrying in {wait_secs}s",
                 "trains": [],
                 "buses": [],
                 "analytics": compute_phase2_analytics(),
@@ -1730,6 +1730,31 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       min-height: 36px;
     }
 
+  
+    /* Fix operator badge colors & red/green verification buttons */
+    .route-badge.op-be { background: #dc2626 !important; color: #ffffff !important; }
+    .route-badge.op-ga { background: #059669 !important; color: #ffffff !important; }
+    .route-badge.op-db { background: #2563eb !important; color: #ffffff !important; }
+    .verify-pills .btn {
+      white-space: nowrap !important;
+      font-weight: 600 !important;
+    }
+    .verify-pills .btn-ok {
+      background: rgba(5, 150, 105, 0.16) !important;
+      border: 1px solid rgba(52, 211, 153, 0.45) !important;
+      color: #6ee7b7 !important;
+    }
+    .verify-pills .btn-bad {
+      background: rgba(220, 38, 38, 0.16) !important;
+      border: 1px solid rgba(248, 113, 113, 0.45) !important;
+      color: #fca5a5 !important;
+    }
+    .verify-pills .btn-voted.btn-ok { background: #059669 !important; color: #ffffff !important; }
+    .verify-pills .btn-voted.btn-bad { background: #dc2626 !important; color: #ffffff !important; }
+    @media (max-width: 520px) {
+      .tabs, .filter-row, .export-row { flex-wrap: wrap !important; overflow-x: visible !important; }
+    }
+
   </style>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1742,7 +1767,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div class="brand-bar">
         <div>
           <div class="brand-title">Maynooth Connection Guard</div>
-          <div class="brand-sub">Live ghost-bus detection ? Maynooth Station rail transfer protection</div>
+          <div class="brand-sub">Live bus tracking • Maynooth Station rail transfer protection</div>
           <div class="sub" id="statusLine" style="margin-top:4px">Connecting to live TFI & Irish Rail feeds...</div>
         </div>
         <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px">
@@ -1755,7 +1780,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <span>Loading cumulative reliability baseline...</span>
       </div>
       <details class="how-details">
-        <summary>How Connection Guard works</summary>
+        <summary>How transfer alerts work</summary>
         <div class="how-body">
           Cross-checks TFI GTFS-Realtime vehicle GPS coordinates and trip updates against Irish Rail Maynooth departures every 45 seconds. Flags unannounced silent ghosts, calculates real bus-to-train transfer buffers, and logs curb-side commuter verifications.
         </div>
@@ -1797,7 +1822,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="map-preview-bar" id="mapPreviewBar" onclick="toggleMapPanel()">
-          <span id="mapPreviewText">Map collapsed ? tap to view live bus pins & station corridor</span>
+          <span id="mapPreviewText">Map collapsed • tap to view live bus pins & station corridor</span>
           <span style="color:#38bdf8;font-weight:700;white-space:nowrap">Show Map</span>
         </div>
         <div id="commuteMap"></div>
@@ -1891,7 +1916,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (b.status === 'SILENT_GHOST_RISK') return '<span class="tag tag-ghost">SILENT GHOST RISK (NO GPS)</span>';
       if (b.status === 'STALLED_GHOST') return '<span class="tag tag-ghost">STALLED / PHANTOM ETA</span>';
       if (b.status === 'STALE_GPS') return '<span class="tag tag-ghost">FROZEN GPS (STALE PING)</span>';
-      const distTxt = (b.distance_km !== null && b.distance_km !== undefined) ? ` ? ${b.distance_km} km away` : '';
+      const distTxt = (b.distance_km !== null && b.distance_km !== undefined) ? ` • ${b.distance_km} km away` : '';
       const lagTxt = (b.gps_eta_mins !== null && b.gps_eta_mins !== undefined && b.gps_eta_mins >= b.mins_away + 5)
         ? ` (~${b.gps_eta_mins}m by GPS)`
         : '';
@@ -1934,15 +1959,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const highStatuses = ['CANCELED', 'SILENT_GHOST_RISK', 'CROWD_CONFIRMED_GHOST', 'STALE_GPS', 'STALLED_GHOST'];
       const delayMins = Math.round(Number(b.delay_mins || 0));
       if (b.status === 'CANCELED') {
-        return `<div class="tfi-compare"><strong>TFI Timetable:</strong> ${b.sched_time} ? <strong>Guard:</strong> Officially canceled in live feed</div>`;
+        return `<div class="tfi-compare"><strong>TFI Timetable:</strong> ${b.sched_time} • <strong>Guard:</strong> Officially canceled in live feed</div>`;
       }
       if (highStatuses.includes(b.status)) {
         const tfiClaim = b.mins_away <= 1 ? 'Due' : `${b.sched_time}`;
-        return `<div class="tfi-compare"><strong>TFI Shows:</strong> ${tfiClaim} ? <strong>Guard:</strong> High ghost risk (no active GPS ping)</div>`;
+        return `<div class="tfi-compare"><strong>Timetable:</strong> ${tfiClaim} • <strong>Guard:</strong> High ghost risk (no active GPS ping)</div>`;
       }
       if (delayMins >= 3) {
         const tfiClaim = b.mins_away <= 1 ? 'Due' : `Sched ${b.sched_time}`;
-        return `<div class="tfi-compare"><strong>TFI Shows:</strong> ${tfiClaim} ? <strong>Guard:</strong> Running +${delayMins} min late (Pred ${b.pred_time})</div>`;
+        return `<div class="tfi-compare"><strong>Timetable:</strong> ${tfiClaim} • <strong>Guard:</strong> Running +${delayMins} min late (Pred ${b.pred_time})</div>`;
       }
       return '';
     }
@@ -2004,7 +2029,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
           <div class="kpi-card">
             <div class="kpi-val" style="color:var(--red)">${t.silent_ghosts}</div>
-            <div class="kpi-lbl">Unannounced Silent Ghosts (vs ${t.official_canceled} Official Canceled)</div>
+            <div class="kpi-lbl">Unannounced no-shows (vs ${t.official_canceled} Official Canceled)</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val" style="color:var(--amber)">${t.heavy_delays}</div>
@@ -2016,7 +2041,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </div>
           <div class="kpi-card">
             <div class="kpi-val" style="color:var(--green)">${t.crowd_total}</div>
-            <div class="kpi-lbl">Crowd Checks (${t.crowd_confirmed_ghosts} Ghosts • ${t.crowd_gps_faults} GPS Faults)</div>
+            <div class="kpi-lbl">Commuter reports (${t.crowd_confirmed_ghosts} Ghosts • ${t.crowd_gps_faults} GPS Faults)</div>
           </div>
         </div>
 
@@ -2165,7 +2190,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const totalGhosts = Number(t.silent_ghosts || 0) + Number(t.official_canceled || 0);
       if (impactEl) {
         impactEl.innerHTML = `
-          <span><strong>${t.total_evaluated || 0}</strong> trips monitored • <strong>${totalGhosts}</strong> ghost/canceled buses caught</span>
+          <span><strong>${t.total_evaluated || 0}</strong> trips monitored • <strong>${totalGhosts}</strong> no-shows or cancellations flagged</span>
           <span style="color:#86efac;font-weight:700">${t.crowd_total || 0} student verifications</span>
         `;
       }
@@ -2217,7 +2242,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="train-card ${idx === 0 ? 'train-primary' : 'train-secondary'}">
           ${idx === 0 ? '<div class="train-tag">Next Departure</div>' : ''}
           <div class="train-dest">To ${tr.destination}</div>
-          <div class="train-meta">Dep ${tr.exp_depart} ? Due in <strong>${tr.due_in}m</strong> ${tr.late_mins > 0 ? `(+${tr.late_mins}m late)` : ''}</div>
+          <div class="train-meta">Dep ${tr.exp_depart} • Due in <strong>${tr.due_in}m</strong> ${tr.late_mins > 0 ? `(+${tr.late_mins}m late)` : ''}</div>
         </div>
       `).join('') || '<div class="sub">No departing trains in window.</div>';
 
@@ -2248,10 +2273,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const renderBusCard = (b, isTerminating) => {
         const isCanceled = b.status === 'CANCELED';
         const delayRounded = Math.round(Number(b.delay_mins || 0));
+        const routeKey = String(b.route || '').trim().toUpperCase();
         const opLower = (b.operator || '').toLowerCase();
-        const opClass = (opLower.includes('?ireann') || opLower.includes('eireann'))
+        const opClass = (['115', '115C', '22'].includes(routeKey) || opLower.includes('éireann') || opLower.includes('eireann'))
           ? 'op-be'
-          : (opLower.includes('go-ahead') || opLower.includes('go ahead') ? 'op-ga' : 'op-db');
+          : ((routeKey === 'W6' || opLower.includes('go-ahead') || opLower.includes('go ahead')) ? 'op-ga' : 'op-db');
 
         let etaHtml = '';
         if (isCanceled) {
@@ -2261,10 +2287,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         } else if (delayRounded >= 2) {
           const delayColor = delayRounded >= 8 ? 'var(--red)' : 'var(--amber)';
           const minsTxt = b.mins_away <= 0 ? 'Due' : `${b.mins_away}m`;
-          etaHtml = `<div class="eta-mins" style="color:${delayColor}">+${delayRounded} min</div><div class="eta-clock">${b.pred_time} (${minsTxt}) ? Sched ${b.sched_time}</div>`;
+          etaHtml = `<div class="eta-mins" style="color:${delayColor}">+${delayRounded} min</div><div class="eta-clock">${b.pred_time} (${minsTxt}) • Sched ${b.sched_time}</div>`;
         } else {
           const minsTxt = b.mins_away <= 0 ? 'Due now' : `in ${b.mins_away} min`;
-          etaHtml = `<div class="eta-mins">${b.pred_time}</div><div class="eta-clock">${minsTxt} ? Sched ${b.sched_time}</div>`;
+          etaHtml = `<div class="eta-mins">${b.pred_time}</div><div class="eta-clock">${minsTxt} • Sched ${b.sched_time}</div>`;
         }
 
         const transferHtml = b.transfer_alert
@@ -2284,7 +2310,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const relMap = getRouteReliabilityMap();
         const rStats = relMap[b.route];
         const relInlineHtml = (rStats && rStats.evaluated >= 3)
-          ? `<span class="route-rel-inline ${rStats.relPct >= 85 ? 'rel-good' : (rStats.relPct >= 70 ? 'rel-mid' : 'rel-bad')}"> ? ${rStats.relPct}% on-time</span>`
+          ? `<span class="route-rel-inline ${rStats.relPct >= 85 ? 'rel-good' : (rStats.relPct >= 70 ? 'rel-mid' : 'rel-bad')}"> • ${rStats.relPct}% on-time</span>`
           : '';
 
         const vKey = `${b.service_date}|${b.trip_id}`;
@@ -2303,10 +2329,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           crowdSummary = `${b.crowd.GHOST} ${unit} reported no-show${voteTime && userVote === 'GHOST' ? ` (you at ${voteTime})` : ''}`;
         }
 
-        const primaryTag = statusBadge(b).replace(/\s\?\s/g, ' ? ');
+        const primaryTag = statusBadge(b).replace(/\s\?\s/g, ' • ');
         const showSecondaryRisk = !b.diagnostic && (b.ghost_risk === 'HIGH' || b.status === 'SILENT_GHOST_RISK');
         const cleanDiag = b.diagnostic
-          ? b.diagnostic.replace(/^Schedule claims due in (\d+ min), but live GPS places the bus ([\d.]+ km away) \(([^)]+)\)\.?$/, 'Live GPS puts bus $2 ($3) ? likely later than $1 schedule.')
+          ? b.diagnostic.replace(/^Schedule claims due in (\d+ min), but live GPS places the bus ([\d.]+ km away) \(([^)]+)\)\.?$/, 'Live GPS puts bus $2 ($3) • likely later than $1 schedule.')
           : '';
 
         return `
@@ -2328,7 +2354,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <summary>Route history & GPS details</summary>
               <div class="card-details-body">
                 <div><strong>Operator:</strong> ${b.operator} (${isTerminating ? 'Drop-off / Terminates' : 'Boarding stop'})</div>
-                <div><strong>Live GPS:</strong> ${distInfo} ? Scheduled ${b.sched_time}</div>
+                <div><strong>Live GPS:</strong> ${distInfo} • Scheduled ${b.sched_time}</div>
                 <div><strong>Recent track record:</strong> ${histInfo}</div>
               </div>
             </details>
@@ -2451,7 +2477,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const etaPhrase = b.status === 'CANCELED'
         ? 'Canceled'
         : (b.mins_away <= 0 ? `Due at ${b.stop_name}` : `Arrives ${b.stop_name} in ${b.mins_away} min (Pred ${b.pred_time})`);
-      strip.innerHTML = `<strong>Route ${b.route}</strong> ? ${b.headsign} ? <strong>${etaPhrase}</strong><div style="color:#94a3b8;margin-top:2px">${b.diagnostic || ''}</div>`;
+      strip.innerHTML = `<strong>Route ${b.route}</strong> • ${b.headsign} • <strong>${etaPhrase}</strong><div style="color:#94a3b8;margin-top:2px">${b.diagnostic || ''}</div>`;
       strip.style.display = 'block';
     }
 
