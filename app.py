@@ -2229,11 +2229,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         const transferHtml = b.transfer_alert
-         ?? `<div class="transfer-box"><strong>Tight Train Transfer:</strong> ${b.transfer_alert.buffer_mins} min margin for ${b.transfer_alert.train_dep} train to ${b.transfer_alert.train_dest}${b.transfer_alert.backup_train ? `<br><em>${b.transfer_alert.backup_train}</em>` : ''}</div>`
+         ? `<div class="transfer-box"><strong>Tight Train Transfer:</strong> ${b.transfer_alert.buffer_mins} min margin for ${b.transfer_alert.train_dep} train to ${b.transfer_alert.train_dest}${b.transfer_alert.backup_train ? `<br><em>${b.transfer_alert.backup_train}</em>` : ''}</div>`
           : '';
 
         const backupHtml = b.backup_bus
-         ?? `<div class="backup-box"><strong>Backup Option:</strong> ${b.backup_bus}</div>`
+         ? `<div class="backup-box"><strong>Backup Option:</strong> ${b.backup_bus}</div>`
           : '';
 
         const compareHtml = buildTfiComparison(b);
@@ -2245,7 +2245,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const relMap = getRouteReliabilityMap();
         const rStats = relMap[b.route];
         const relInlineHtml = (rStats && rStats.evaluated >= 3)
-         ?? `<span class="route-rel-inline ${rStats.relPct >= 85 ? 'rel-good' : (rStats.relPct >= 70 ? 'rel-mid' : 'rel-bad')}">? ${rStats.relPct}% reliable</span>`
+         ? `<span class="route-rel-inline ${rStats.relPct >= 85 ? 'rel-good' : (rStats.relPct >= 70 ? 'rel-mid' : 'rel-bad')}">? ${rStats.relPct}% reliable</span>`
           : '';
 
         const vKey = `${b.service_date}|${b.trip_id}`;
