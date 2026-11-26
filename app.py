@@ -2361,8 +2361,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="verify-bar" onclick="event.stopPropagation()">
               <span class="verify-label">${crowdSummary}</span>
               <div class="verify-pills">
-                <button class="btn btn-ok ${userVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${arrivedDisabled} onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'ARRIVED')">Arrived (${b.crowd.ARRIVED})</button>
-                <button class="btn btn-bad ${userVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${ghostDisabled} onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'GHOST')">No-show (${b.crowd.GHOST})</button>
+                <button class="btn btn-ok ${userVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${arrivedDisabled} onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','ARRIVED')">Arrived (${b.crowd.ARRIVED})</button>
+                <button class="btn btn-bad ${userVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${ghostDisabled} onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','GHOST')">No-show (${b.crowd.GHOST})</button>
               </div>
             </div>
           </div>
