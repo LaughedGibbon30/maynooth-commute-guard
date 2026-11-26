@@ -1254,7 +1254,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     .pill.active { background: var(--blue); color: #0f172a; font-weight: 700; border-color: var(--blue); }
     .section-title { font-size: 0.9rem; font-weight: 700; text-transform: none; letter-spacing: -0.01em; color: #cbd5e1; margin: 16px 0 8px; }
-    .train-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 8px; margin-bottom: 14px; }
+    .train-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(225px, 1fr)); gap: 8px; margin-bottom: 14px; }
     .train-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
     .train-dest { font-weight: 700; font-size: 0.92rem; }
     .train-meta { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
@@ -1985,7 +1985,7 @@ function getVoted() {
       const vKey = `${serviceDate}|${tripId}`;
       const voted = getVoted();
       if (voted[vKey]) {
-        showToast('Already verified this bus on this device');
+        showToast('Already verified this service on this device');
         return;
       }
       try {
@@ -2008,15 +2008,30 @@ function getVoted() {
           voted[vKey] = { verdict: verdict, time: `${hh}:${mm}` };
           try { localStorage.setItem(VOTED_KEY, JSON.stringify(voted)); } catch (e) {}
           const out = await res.json();
-          if (latestData && latestData.buses) {
-            latestData.buses.forEach(b => {
-              if (b.trip_id === tripId && b.service_date === serviceDate) {
-                b.crowd = out.tally;
-              }
-            });
+          if (latestData) {
+            if (latestData.buses) {
+              latestData.buses.forEach(b => {
+                if (b.trip_id === tripId && b.service_date === serviceDate) {
+                  b.crowd = out.tally;
+                }
+              });
+            }
+            if (latestData.analytics && latestData.analytics.totals && typeof latestData.analytics.totals.crowd_reports === 'number') {
+              latestData.analytics.totals.crowd_reports += 1;
+            }
+            if (latestData.stats && typeof latestData.stats.verifications === 'number') {
+              latestData.stats.verifications += 1;
+            }
             render();
           }
-          showToast(verdict === 'ARRIVED' ? 'Logged: Bus Arrived' : 'Logged: Ghost Bus');
+          const rStr = String(route || '');
+          let toastMsg = verdict === 'ARRIVED' ? 'Logged: Bus Arrived' : 'Logged: Ghost Bus';
+          if (rStr.startsWith('Transfer ')) {
+            toastMsg = verdict === 'ARRIVED' ? 'Logged: Caught Train' : 'Logged: Missed Train';
+          } else if (rStr === 'Irish Rail') {
+            toastMsg = verdict === 'ARRIVED' ? 'Logged: Train Departed' : 'Logged: Train Delayed / Canceled';
+          }
+          showToast(toastMsg);
         }
       } catch (e) {
         showToast('Network error saving report');
@@ -2199,11 +2214,15 @@ function getVoted() {
       const buses = latestData.buses || [];
       const trains = latestData.trains || [];
       const ghostStatuses = ['CANCELED', 'SILENT_GHOST_RISK', 'CROWD_CONFIRMED_GHOST', 'STALE_GPS', 'STALLED_GHOST'];
+      const todayStr = (latestData.service_date)
+        || (buses[0] && buses[0].service_date)
+        || new Date().toISOString().slice(0, 10);
 
       let cls = 'hero-safe';
       let pill = 'ALL CLEAR';
       let meta = 'Live Connection Guard';
       let msg = `Monitoring ${buses.length} Maynooth bus services and ${trains.length} departing trains. No active connection risks detected.`;
+      let activeTransferCheck = null;
 
       // Priority 1: Check explicit transfer alerts (tight or missed train connections)
       const riskyTransfer = buses.find(b => b.transfer_alert && (ghostStatuses.includes(b.status) || b.transfer_alert.buffer_mins <= 2));
@@ -2221,12 +2240,24 @@ function getVoted() {
               : `running +${Math.round(riskyTransfer.delay_mins || 0)} min late`);
         const backupTxt = ta.backup_train ? ` Next safe option: ${ta.backup_train}.` : '';
         msg = `Route ${riskyTransfer.route} is ${reason}. Likely to miss the ${ta.train_dep} train to ${ta.train_dest}.${backupTxt}`;
+        activeTransferCheck = {
+          busRoute: riskyTransfer.route,
+          trainDep: ta.train_dep,
+          trainDest: ta.train_dest,
+          status: riskyTransfer.status || 'CONNECTION_AT_RISK'
+        };
       } else if (tightTransfer) {
         const ta = tightTransfer.transfer_alert;
         cls = 'hero-warn';
         pill = 'TIGHT CONNECTION';
         meta = `${ta.buffer_mins} min buffer`;
         msg = `Route ${tightTransfer.route} predicted at ${tightTransfer.pred_time}, leaving a ${ta.buffer_mins} min buffer for the ${ta.train_dep} train to ${ta.train_dest}.`;
+        activeTransferCheck = {
+          busRoute: tightTransfer.route,
+          trainDep: ta.train_dep,
+          trainDest: ta.train_dest,
+          status: 'TIGHT_CONNECTION'
+        };
       } else {
         // Priority 2: Pair the next active boardable bus with the next departing train
         const nextBus = buses.find(b => b.pickup_type !== '1' && b.stop_role !== 'TERMINUS' && !ghostStatuses.includes(b.status));
@@ -2254,6 +2285,12 @@ function getVoted() {
               pill = 'TIGHT CONNECTION';
               meta = `${buffer} min buffer`;
               msg = `Route ${nextBus.route} arrives ${nextBus.pred_time}, train to ${matchedTrain.destination} departs ${matchedTrain.exp_depart} (${buffer} min buffer).`;
+              activeTransferCheck = {
+                busRoute: nextBus.route,
+                trainDep: matchedTrain.exp_depart,
+                trainDest: matchedTrain.destination,
+                status: 'TIGHT_CONNECTION'
+              };
             } else {
               cls = 'hero-safe';
               pill = 'CONNECTION SAFE';
@@ -2276,6 +2313,25 @@ function getVoted() {
         }
       }
 
+      let transferVerifyHtml = '';
+      if (activeTransferCheck) {
+        const voted = getVoted();
+        const xferRoute = `Transfer ${activeTransferCheck.busRoute} -> ${activeTransferCheck.trainDep}`;
+        const xferTripId = `xfer|${activeTransferCheck.busRoute}|${activeTransferCheck.trainDep}|${activeTransferCheck.trainDest}`;
+        const xferKey = `${todayStr}|${xferTripId}`;
+        const xferVote = voted[xferKey] ? voted[xferKey].verdict : '';
+        const xferDisabled = xferVote ? 'disabled' : '';
+        transferVerifyHtml = `
+          <div class="hero-verify-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.12);flex-wrap:wrap;">
+            <span style="font-size:12px;color:#cbd5e1;font-weight:600;">Platform check:</span>
+            <div class="verify-pills">
+              <button type="button" class="btn btn-ok ${xferVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${xferDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','ARRIVED')">Caught train</button>
+              <button type="button" class="btn btn-bad ${xferVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${xferDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','GHOST')">Missed train</button>
+            </div>
+          </div>
+        `;
+      }
+
       box.className = `hero-banner ${cls}`;
       box.innerHTML = `
         <div class="hero-top">
@@ -2283,6 +2339,7 @@ function getVoted() {
           <span class="hero-meta">${meta}</span>
         </div>
         <div class="hero-msg">${msg}</div>
+        ${transferVerifyHtml}
       `;
     }
 
@@ -2359,16 +2416,31 @@ function getVoted() {
 
       renderImpactAndReliability();
       renderHeroBanner();
+      const voted = getVoted();
+      const todayTrainDate = (latestData.service_date)
+        || (latestData.buses && latestData.buses[0] && latestData.buses[0].service_date)
+        || new Date().toISOString().slice(0, 10);
       const trainsBox = document.getElementById('trainsBox');
-      trainsBox.innerHTML = latestData.trains.map((tr, idx) => `
+      trainsBox.innerHTML = latestData.trains.map((tr, idx) => {
+        const schedDep = String(tr.sched_depart || tr.exp_depart || '');
+        const trKey = `${todayTrainDate}|${schedDep}`;
+        const trVote = voted[trKey] ? voted[trKey].verdict : '';
+        const trDisabled = trVote ? 'disabled' : '';
+        const trStatus = (tr.late_mins && tr.late_mins > 0) ? `DELAYED_${tr.late_mins}M` : 'ON_TIME';
+        const trStopLabel = `Maynooth Station -> ${tr.destination || 'Train'}`;
+        return `
         <div class="train-card ${idx === 0 ? 'train-primary' : 'train-secondary'}">
           ${idx === 0 ? '<div class="train-tag">Next Departure</div>' : ''}
           <div class="train-dest">To ${tr.destination}</div>
           <div class="train-meta">Dep ${tr.exp_depart} • Due in <strong>${tr.due_in}m</strong> ${tr.late_mins > 0 ? `(+${tr.late_mins}m late)` : ''}</div>
+          <div class="verify-pills" style="margin-top:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-ok ${trVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${trDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','ARRIVED')">Departed</button>
+            <button type="button" class="btn btn-bad ${trVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${trDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','GHOST')">Delayed / Canceled</button>
+          </div>
         </div>
-      `).join('') || '<div class="sub">No departing trains in window.</div>';
+      `;
+      }).join('') || '<div class="sub">No departing trains in window.</div>';
 
-      const voted = getVoted();
       const qSearch = (busSearchQuery || '').trim().toLowerCase();
       const seenTripsAll = new Set();
       const filteredBuses = latestData.buses.filter(b => {
