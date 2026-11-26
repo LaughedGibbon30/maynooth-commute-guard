@@ -1696,12 +1696,47 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       border-color: #38bdf8;
       color: #f8fafc;
     }
+  
+    /* Step 1: Operator-coded badges & compact human-crafted cards */
+    .route-badge.op-be { background: #dc2626; color: #ffffff; }
+    .route-badge.op-ga { background: #059669; color: #ffffff; }
+    .route-badge.op-db { background: #2563eb; color: #ffffff; }
+    .op-legend {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+      font-size: 12px; color: var(--muted); margin: 4px 0 10px;
+    }
+    .op-legend span { display: inline-flex; align-items: center; gap: 5px; }
+    .op-dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; }
+    .diag-note {
+      font-size: 12.5px; line-height: 1.45; color: #cbd5e1;
+      margin-top: 7px; padding-left: 9px; border-left: 2px solid #38bdf8;
+    }
+    .diag-note.note-warn { border-left-color: var(--amber); color: #fde68a; }
+    .diag-note.note-bad { border-left-color: var(--red); color: #fecaca; }
+    .map-inline-link {
+      color: #38bdf8; font-weight: 600; text-decoration: none; margin-left: 4px;
+    }
+    .map-inline-link:hover { text-decoration: underline; }
+    .verify-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; margin-top: 10px; padding-top: 9px;
+      border-top: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .verify-label { font-size: 12px; color: var(--muted); }
+    .verify-pills { display: flex; gap: 6px; flex-shrink: 0; }
+    .verify-pills .btn {
+      width: auto !important; padding: 6px 11px !important;
+      font-size: 12px !important; border-radius: 999px !important;
+      min-height: 36px;
+    }
+
   </style>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap">
 </head>
 <body>
       <div class="brand-bar">
@@ -2213,39 +2248,43 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const renderBusCard = (b, isTerminating) => {
         const isCanceled = b.status === 'CANCELED';
         const delayRounded = Math.round(Number(b.delay_mins || 0));
+        const opLower = (b.operator || '').toLowerCase();
+        const opClass = (opLower.includes('?ireann') || opLower.includes('eireann'))
+          ? 'op-be'
+          : (opLower.includes('go-ahead') || opLower.includes('go ahead') ? 'op-ga' : 'op-db');
 
         let etaHtml = '';
         if (isCanceled) {
           etaHtml = `<div class="eta-mins" style="color:var(--red)">Canceled</div><div class="eta-clock" style="text-decoration:line-through">Sched ${b.sched_time}</div>`;
         } else if (isTerminating) {
-          etaHtml = `<div class="eta-mins" style="color:var(--muted)">Arriving</div><div class="eta-clock">Pred ${b.pred_time} (Sched ${b.sched_time})</div>`;
+          etaHtml = `<div class="eta-mins" style="color:var(--muted)">Arriving</div><div class="eta-clock">${b.pred_time} (Sched ${b.sched_time})</div>`;
         } else if (delayRounded >= 2) {
           const delayColor = delayRounded >= 8 ? 'var(--red)' : 'var(--amber)';
           const minsTxt = b.mins_away <= 0 ? 'Due' : `${b.mins_away}m`;
-          etaHtml = `<div class="eta-mins" style="color:${delayColor}">+${delayRounded} min</div><div class="eta-clock">Pred ${b.pred_time} (${minsTxt}) • Sched ${b.sched_time}</div>`;
+          etaHtml = `<div class="eta-mins" style="color:${delayColor}">+${delayRounded} min</div><div class="eta-clock">${b.pred_time} (${minsTxt}) ? Sched ${b.sched_time}</div>`;
         } else {
           const minsTxt = b.mins_away <= 0 ? 'Due now' : `in ${b.mins_away} min`;
-          etaHtml = `<div class="eta-mins">Pred ${b.pred_time}</div><div class="eta-clock">${minsTxt} • Sched ${b.sched_time}</div>`;
+          etaHtml = `<div class="eta-mins">${b.pred_time}</div><div class="eta-clock">${minsTxt} ? Sched ${b.sched_time}</div>`;
         }
 
         const transferHtml = b.transfer_alert
-          ? `<div class="transfer-box"><strong>Tight Train Transfer:</strong> ${b.transfer_alert.buffer_mins} min margin for ${b.transfer_alert.train_dep} train to ${b.transfer_alert.train_dest}${b.transfer_alert.backup_train ? `<br><em>${b.transfer_alert.backup_train}</em>` : ''}</div>`
+          ? `<div class="transfer-box"><strong>Tight train connection:</strong> ${b.transfer_alert.buffer_mins} min buffer for ${b.transfer_alert.train_dep} to ${b.transfer_alert.train_dest}${b.transfer_alert.backup_train ? `<br><em>${b.transfer_alert.backup_train}</em>` : ''}</div>`
           : '';
 
         const backupHtml = b.backup_bus
-          ? `<div class="backup-box"><strong>Backup Option:</strong> ${b.backup_bus}</div>`
+          ? `<div class="backup-box"><strong>Next alternative:</strong> ${b.backup_bus}</div>`
           : '';
 
         const compareHtml = buildTfiComparison(b);
         const distInfo = (b.distance_km !== null && b.distance_km !== undefined) ? `${b.distance_km} km from stop` : 'Distance unavailable';
         const histInfo = (b.history && (b.history.ghosts > 0 || b.history.delays > 0))
-          ? `${b.history.ghosts} logged ghosts, ${b.history.delays} delays`
-          : 'No prior disruptions logged';
+          ? `${b.history.ghosts} no-shows, ${b.history.delays} delays logged`
+          : 'No recent disruptions logged';
 
         const relMap = getRouteReliabilityMap();
         const rStats = relMap[b.route];
         const relInlineHtml = (rStats && rStats.evaluated >= 3)
-          ? `<span class="route-rel-inline ${rStats.relPct >= 85 ? 'rel-good' : (rStats.relPct >= 70 ? 'rel-mid' : 'rel-bad')}">? ${rStats.relPct}% reliable</span>`
+          ? `<span class="route-rel-inline ${rStats.relPct >= 85 ? 'rel-good' : (rStats.relPct >= 70 ? 'rel-mid' : 'rel-bad')}"> ? ${rStats.relPct}% on-time</span>`
           : '';
 
         const vKey = `${b.service_date}|${b.trip_id}`;
@@ -2255,48 +2294,50 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const arrivedDisabled = (isCanceled || userVote) ? 'disabled' : '';
         const ghostDisabled = (isTerminating || userVote) ? 'disabled' : '';
 
-        let crowdSummary = 'Help verify curb-side arrival';
+        let crowdSummary = 'At the stop?';
         if (b.crowd.ARRIVED > 0) {
-          const unit = b.crowd.ARRIVED === 1 ? 'student' : 'students';
-          crowdSummary = `${b.crowd.ARRIVED} ${unit} confirmed bus arrived${voteTime && userVote === 'ARRIVED' ? ` (you at ${voteTime})` : ''}`;
+          const unit = b.crowd.ARRIVED === 1 ? 'commuter' : 'commuters';
+          crowdSummary = `${b.crowd.ARRIVED} ${unit} confirmed arrived${voteTime && userVote === 'ARRIVED' ? ` (you at ${voteTime})` : ''}`;
         } else if (b.crowd.GHOST > 0) {
-          const unit = b.crowd.GHOST === 1 ? 'student' : 'students';
-          crowdSummary = `${b.crowd.GHOST} ${unit} reported ghost bus${voteTime && userVote === 'GHOST' ? ` (you at ${voteTime})` : ''}`;
+          const unit = b.crowd.GHOST === 1 ? 'commuter' : 'commuters';
+          crowdSummary = `${b.crowd.GHOST} ${unit} reported no-show${voteTime && userVote === 'GHOST' ? ` (you at ${voteTime})` : ''}`;
         }
+
+        const primaryTag = statusBadge(b).replace(/\s\?\s/g, ' ? ');
+        const showSecondaryRisk = !b.diagnostic && (b.ghost_risk === 'HIGH' || b.status === 'SILENT_GHOST_RISK');
+        const cleanDiag = b.diagnostic
+          ? b.diagnostic.replace(/^Schedule claims due in (\d+ min), but live GPS places the bus ([\d.]+ km away) \(([^)]+)\)\.?$/, 'Live GPS puts bus $2 ($3) ? likely later than $1 schedule.')
+          : '';
 
         return `
           <div class="bus-card ${isTerminating ? 'bus-terminating' : ''}" id="card-${b.trip_id}" onclick="focusBusOnMap('${b.trip_id}', false, ${b.bus_lat ?? 'null'}, ${b.bus_lon ?? 'null'})">
             <div class="bus-top">
-              <div class="route-badge">${b.route}</div>
+              <div class="route-badge ${opClass}">${b.route}</div>
               <div class="bus-info">
                 <div class="bus-head">${b.headsign || 'Maynooth Service'}</div>
-                <div class="bus-stop">${b.stop_name} • <strong>${b.operator}</strong>${relInlineHtml}</div>
+                <div class="bus-stop">${b.stop_name}${relInlineHtml}</div>
               </div>
               <div class="eta">${etaHtml}</div>
             </div>
-            <div class="tags">${statusBadge(b)}${ghostRiskBadge(b)}</div>
+            <div class="tags">${primaryTag}${showSecondaryRisk ? ghostRiskBadge(b) : ''}</div>
             ${compareHtml}
             ${transferHtml}
             ${backupHtml}
-            ${b.diagnostic ? `<div class="diag-box ${['CANCELED','SILENT_GHOST_RISK','CROWD_CONFIRMED_GHOST','STALE_GPS','STALLED_GHOST'].includes(b.status) ? 'diag-bad' : (['HEAVY_DELAY','GPS_FAULT_VERIFIED'].includes(b.status) ? 'diag-warn' : '')}"><strong>Diagnostic:</strong> ${b.diagnostic}${(b.bus_lat !== null && b.bus_lon !== null) ? ` <span style="color:#38bdf8;font-weight:600;cursor:pointer;text-decoration:underline" onclick="event.stopPropagation();focusBusOnMap('${b.trip_id}', true, ${b.bus_lat ?? 'null'}, ${b.bus_lon ?? 'null'})">[Locate on Map]</span>` : ''}</div>` : ''}
+            ${cleanDiag ? `<div class="diag-note ${['CANCELED','SILENT_GHOST_RISK','CROWD_CONFIRMED_GHOST','STALE_GPS','STALLED_GHOST'].includes(b.status) ? 'note-bad' : (['HEAVY_DELAY','GPS_FAULT_VERIFIED'].includes(b.status) ? 'note-warn' : '')}">${cleanDiag}${(b.bus_lat !== null && b.bus_lon !== null) ? ` <a href="#liveMap" class="map-inline-link" onclick="event.preventDefault();event.stopPropagation();focusBusOnMap('${b.trip_id}', true, ${b.bus_lat ?? 'null'}, ${b.bus_lon ?? 'null'})">View on map</a>` : ''}</div>` : ''}
             <details class="card-details" onclick="event.stopPropagation()">
-              <summary>Telemetry & historical details</summary>
+              <summary>Route history & GPS details</summary>
               <div class="card-details-body">
-                <div><strong>Direction:</strong> ${b.maynooth_flow || 'THROUGH'} (${isTerminating ? 'Drop-off / Terminates here' : 'Boarding stop'})</div>
-                <div><strong>Live Telemetry:</strong> ${distInfo} • Scheduled ${b.sched_time}</div>
-                <div><strong>Route History:</strong> ${histInfo}</div>
+                <div><strong>Operator:</strong> ${b.operator} (${isTerminating ? 'Drop-off / Terminates' : 'Boarding stop'})</div>
+                <div><strong>Live GPS:</strong> ${distInfo} ? Scheduled ${b.sched_time}</div>
+                <div><strong>Recent track record:</strong> ${histInfo}</div>
               </div>
             </details>
-            <div class="crowd-proof"><span>${crowdSummary}</span><span>Live Stop Check</span></div>
-            <div class="verify-row" onclick="event.stopPropagation()">
-              <button class="btn btn-ok ${userVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${arrivedDisabled}
-                onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}','${b.stop_name.replace(/'/g, "")}','${b.status}','ARRIVED')">
-                ${userVote === 'ARRIVED' ? 'Voted Arrived' : 'Bus Arrived'} (${b.crowd.ARRIVED})
-              </button>
-              <button class="btn btn-bad ${userVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${ghostDisabled}
-                onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}','${b.stop_name.replace(/'/g, "")}','${b.status}','GHOST')">
-                ${userVote === 'GHOST' ? 'Voted Ghost' : 'Ghost Bus'} (${b.crowd.GHOST})
-              </button>
+            <div class="verify-bar" onclick="event.stopPropagation()">
+              <span class="verify-label">${crowdSummary}</span>
+              <div class="verify-pills">
+                <button class="btn btn-ok ${userVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${arrivedDisabled} onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}','${b.stop_name.replace(/'/g, ">Arrived (${b.crowd.ARRIVED})</button>
+                <button class="btn btn-bad ${userVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${ghostDisabled} onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}','${b.stop_name.replace(/'/g, ">No-show (${b.crowd.GHOST})</button>
+              </div>
             </div>
           </div>
         `;
