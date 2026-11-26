@@ -1238,7 +1238,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       --text: #f8fafc; --muted: #a8b8cd;
       --green: #22c55e; --amber: #f59e0b; --red: #ef4444; --blue: #38bdf8;
     }
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: var(--bg); color: var(--text); padding: 14px; max-width: 680px; margin: 0 auto; }
     header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
     h1 { font-size: 1.2rem; font-weight: 700; }
@@ -1253,7 +1253,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       padding: 6px 12px; border-radius: 999px; font-size: 0.82rem; cursor: pointer; white-space: nowrap;
     }
     .pill.active { background: var(--blue); color: #0f172a; font-weight: 700; border-color: var(--blue); }
-    .section-title { font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 14px 0 8px; }
+    .section-title { font-size: 0.9rem; font-weight: 700; text-transform: none; letter-spacing: -0.01em; color: #cbd5e1; margin: 16px 0 8px; }
     .train-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 8px; margin-bottom: 14px; }
     .train-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
     .train-dest { font-weight: 700; font-size: 0.92rem; }
@@ -1300,8 +1300,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .bus-card.card-highlight {
       border-color: #38bdf8 !important; box-shadow: 0 0 0 2px rgba(56,189,248,0.35);
     }
-    body { font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif; }
-    .eta-mins, .eta-clock, .kpi-val, .route-badge { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+    body, button, input, select, textarea { font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; -webkit-font-smoothing: antialiased; }
+    .eta-mins, .eta-clock, .kpi-val, .route-badge { font-family: 'Plus Jakarta Sans', sans-serif; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
     .pill-bar { scrollbar-width: none; -ms-overflow-style: none; }
     .pill-bar::-webkit-scrollbar { display: none; }
     .bus-info { flex: 1; }
@@ -1829,6 +1829,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       height: 8px;
       border-radius: 999px;
       display: inline-block;
+    }
+
+  
+    /* Item 1: Clean transit typography override */
+    html, body, button, input, select, textarea {
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
+    }
+    .eta-mins, .eta-clock, .kpi-val, .route-badge {
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif !important;
+      font-variant-numeric: tabular-nums !important;
     }
 
   </style>
