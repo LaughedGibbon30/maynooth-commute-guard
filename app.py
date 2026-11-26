@@ -1841,6 +1841,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       font-variant-numeric: tabular-nums !important;
     }
 
+  
+    /* Item 2: Wrap filter tabs & CSV pills cleanly on desktop and mobile */
+    .pill-bar {
+      flex-wrap: wrap !important;
+      overflow-x: visible !important;
+    }
+
   </style>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1888,10 +1895,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="hero-msg">Evaluating live bus positions and Maynooth train departures...</div>
       </div>
-    <div class="section-title">Next Trains Departing Maynooth Station</div>
+    <div class="section-title">Next trains departing Maynooth Station</div>
     <div class="train-strip" id="trainsBox"></div>
 
-    <div class="section-title">Live Buses & Crowd Ground-Truth Check</div>
+    <div class="section-title">Live buses & stop updates</div>
           <div class="map-card" id="mapCard">
         <div class="map-header">
           <div>
@@ -2132,7 +2139,7 @@ function getVoted() {
       }).join('') || '<div class="sub">No operator events logged yet.</div>';
 
       document.getElementById('analyticsView').innerHTML = `
-        <div class="section-title">Phase 2 Baseline Telemetry Summary (${t.total_evaluated} Scheduled Trips Evaluated)</div>
+        <div class="section-title">Maynooth service reliability summary (${t.total_evaluated} Scheduled Trips Evaluated)</div>
         <div class="kpi-grid">
           <div class="kpi-card">
             <div class="kpi-val" style="color:var(--green)">${t.otp_pct}%</div>
@@ -2160,13 +2167,13 @@ function getVoted() {
           </div>
         </div>
 
-        <div class="section-title">Disruptions by Route (Red = Ghost/Cancel, Amber = 10m+ Delay)</div>
+        <div class="section-title">Reliability by route (red = no-show/canceled, amber = 10m+ late)</div>
         <div class="chart-card">${barsHtml}</div>
 
-        <div class="section-title">Disruptions by Operator (agency.txt)</div>
+        <div class="section-title">Reliability by operator</div>
         <div class="chart-card">${opBarsHtml}</div>
 
-        <div class="section-title">Export NTA Evidence CSVs</div>
+        <div class="section-title">Download reliability data (CSV)</div>
         <div class="pill-bar">
           <a class="pill" href="/api/export/daily_summary.csv" style="text-decoration:none">daily_summary.csv</a>
           <a class="pill" href="/api/export/baseline_events.csv" style="text-decoration:none">baseline_events.csv</a>
