@@ -1858,7 +1858,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (b.status === 'STALE_GPS') return '<span class="tag tag-ghost">FROZEN GPS (STALE PING)</span>';
       const distTxt = (b.distance_km !== null && b.distance_km !== undefined) ? ` ? ${b.distance_km} km away` : '';
       const lagTxt = (b.gps_eta_mins !== null && b.gps_eta_mins !== undefined && b.gps_eta_mins >= b.mins_away + 5)
-        ? ` (~${b.gps_eta_mins}m by GPS)`
+       ?? ` (~${b.gps_eta_mins}m by GPS)`
         : '';
       if (b.status === 'HEAVY_DELAY') return `<span class="tag tag-delay">+${b.delay_mins}m LATE${distTxt}${lagTxt}</span>`;
       if (b.status === 'GPS_LIVE') {
@@ -2033,9 +2033,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         pill = 'CONNECTION AT RISK';
         meta = `Route ${riskyTransfer.route} to Train`;
         const reason = riskyTransfer.status === 'CANCELED'
-          ? 'officially canceled'
+         ?? 'officially canceled'
           : (ghostStatuses.includes(riskyTransfer.status)
-              ? 'flagged high ghost risk (no live GPS)'
+             ?? 'flagged high ghost risk (no live GPS)'
               : `running +${Math.round(riskyTransfer.delay_mins || 0)} min late`);
         const backupTxt = ta.backup_train ? ` Next safe option: ${ta.backup_train}.` : '';
         msg = `Route ${riskyTransfer.route} is ${reason}. Likely to miss the ${ta.train_dep} train to ${ta.train_dest}.${backupTxt}`;
@@ -2229,23 +2229,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         const transferHtml = b.transfer_alert
-          ? `<div class="transfer-box"><strong>Tight Train Transfer:</strong> ${b.transfer_alert.buffer_mins} min margin for ${b.transfer_alert.train_dep} train to ${b.transfer_alert.train_dest}${b.transfer_alert.backup_train ? `<br><em>${b.transfer_alert.backup_train}</em>` : ''}</div>`
+         ?? `<div class="transfer-box"><strong>Tight Train Transfer:</strong> ${b.transfer_alert.buffer_mins} min margin for ${b.transfer_alert.train_dep} train to ${b.transfer_alert.train_dest}${b.transfer_alert.backup_train ? `<br><em>${b.transfer_alert.backup_train}</em>` : ''}</div>`
           : '';
 
         const backupHtml = b.backup_bus
-          ? `<div class="backup-box"><strong>Backup Option:</strong> ${b.backup_bus}</div>`
+         ?? `<div class="backup-box"><strong>Backup Option:</strong> ${b.backup_bus}</div>`
           : '';
 
         const compareHtml = buildTfiComparison(b);
         const distInfo = (b.distance_km !== null && b.distance_km !== undefined) ? `${b.distance_km} km from stop` : 'Distance unavailable';
         const histInfo = (b.history && (b.history.ghosts > 0 || b.history.delays > 0))
-          ? `${b.history.ghosts} logged ghosts, ${b.history.delays} delays`
+         ?? `${b.history.ghosts} logged ghosts, ${b.history.delays} delays`
           : 'No prior disruptions logged';
 
         const relMap = getRouteReliabilityMap();
         const rStats = relMap[b.route];
         const relInlineHtml = (rStats && rStats.evaluated >= 3)
-          ? `<span class="route-rel-inline ${rStats.relPct >= 85 ? 'rel-good' : (rStats.relPct >= 70 ? 'rel-mid' : 'rel-bad')}">? ${rStats.relPct}% reliable</span>`
+         ?? `<span class="route-rel-inline ${rStats.relPct >= 85 ? 'rel-good' : (rStats.relPct >= 70 ? 'rel-mid' : 'rel-bad')}">? ${rStats.relPct}% reliable</span>`
           : '';
 
         const vKey = `${b.service_date}|${b.trip_id}`;
@@ -2405,7 +2405,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const strip = document.getElementById('mapStatusStrip');
       if (!strip || !b) return;
       const etaPhrase = b.status === 'CANCELED'
-        ? 'Canceled'
+       ?? 'Canceled'
         : (b.mins_away <= 0 ? `Due at ${b.stop_name}` : `Arrives ${b.stop_name} in ${b.mins_away} min (Pred ${b.pred_time})`);
       strip.innerHTML = `<strong>Route ${b.route}</strong> ? ${b.headsign} ? <strong>${etaPhrase}</strong><div style="color:#94a3b8;margin-top:2px">${b.diagnostic || ''}</div>`;
       strip.style.display = 'block';
@@ -2503,8 +2503,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const entries = Object.entries(lastRenderedStops);
       if (entries.length > 0) {
         entries.forEach(([sid, st]) => {
-          const sLat = st.stop_lat  ? st.lat;
-          const sLon = st.stop_lon  ? st.lon;
+          const sLat = st.stop_lat ?? st.lat;
+          const sLon = st.stop_lon ?? st.lon;
           if (sLat == null || sLon == null) return;
           const isStn = (st.stop_name || '').toLowerCase().includes('station');
           const label = isStn ? 'Station' : 'Campus';
@@ -2547,7 +2547,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         });
 
         const etaShort = b.status === 'CANCELED'
-          ? 'Canceled'
+         ?? 'Canceled'
           : (b.mins_away <= 0 ? `Due at ${b.stop_name}` : `Arrives ${b.stop_name} in ${b.mins_away}m`);
         const delayShort = delayVal >= 2 ? ` (+${Math.round(delayVal)}m)` : '';
 
