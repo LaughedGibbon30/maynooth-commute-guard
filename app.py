@@ -1755,6 +1755,82 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       .tabs, .filter-row, .export-row { flex-wrap: wrap !important; overflow-x: visible !important; }
     }
 
+  
+    /* Route & destination search bar */
+    .bus-search-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      margin: 10px 0 8px;
+    }
+    .bus-search-icon {
+      position: absolute;
+      left: 12px;
+      width: 16px;
+      height: 16px;
+      color: #94a3b8;
+      pointer-events: none;
+    }
+    .bus-search-input {
+      width: 100%;
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      border-radius: 12px;
+      color: #f8fafc;
+      font-family: inherit;
+      font-size: 16px;
+      padding: 10px 38px 10px 36px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .bus-search-input::placeholder {
+      color: #64748b;
+      font-size: 14px;
+    }
+    .bus-search-input:focus {
+      border-color: #38bdf8;
+      box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.15);
+    }
+    .bus-search-clear {
+      position: absolute;
+      right: 8px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.18);
+      color: #e2e8f0;
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .bus-search-clear:hover {
+      background: rgba(148, 163, 184, 0.3);
+    }
+    .op-key-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      font-size: 12px;
+      color: #94a3b8;
+      margin: 0 0 10px;
+    }
+    .op-key-row span {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .op-key-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      display: inline-block;
+    }
+
   </style>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1829,6 +1905,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="map-status-strip" id="mapStatusStrip"></div>
       </div>
       <div class="rel-strip" id="routeReliabilityStrip"></div>
+            <div class="bus-search-wrap">
+        <svg class="bus-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        <input type="search" id="busSearchInput" class="bus-search-input" placeholder="Search route, destination, or stop (e.g. 115, Enfield, C3)..." oninput="onBusSearchInput(this.value)" autocomplete="off" spellcheck="false" />
+        <button type="button" id="busSearchClear" class="bus-search-clear" onclick="clearBusSearch()" aria-label="Clear bus search">×</button>
+      </div>
+      <div class="op-key-row">
+        <span><i class="op-key-dot" style="background:#dc2626"></i>Bus Éireann</span>
+        <span><i class="op-key-dot" style="background:#059669"></i>Go-Ahead</span>
+        <span><i class="op-key-dot" style="background:#2563eb"></i>Dublin Bus</span>
+      </div>
       <div id="busesBox"></div>
   </div>
 
@@ -1841,7 +1930,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let latestData = null;
     const VOTED_KEY = 'mcg_voted_trips';
 
-    function getVoted() {
+        let busSearchQuery = '';
+    function onBusSearchInput(val) {
+      busSearchQuery = String(val || '');
+      const clearBtn = document.getElementById('busSearchClear');
+      if (clearBtn) clearBtn.style.display = busSearchQuery.trim() ? 'inline-flex' : 'none';
+      if (typeof latestData !== 'undefined' && latestData) render();
+    }
+    function clearBusSearch() {
+      const inp = document.getElementById('busSearchInput');
+      if (inp) {
+        inp.value = '';
+        inp.focus();
+      }
+      onBusSearchInput('');
+    }
+
+function getVoted() {
       try { return JSON.parse(localStorage.getItem(VOTED_KEY) || '{}'); } catch (e) { return {}; }
     }
 
@@ -2247,8 +2352,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `).join('') || '<div class="sub">No departing trains in window.</div>';
 
       const voted = getVoted();
+      const qSearch = (busSearchQuery || '').trim().toLowerCase();
       const seenTripsAll = new Set();
       const filteredBuses = latestData.buses.filter(b => {
+        if (qSearch) {
+          const hay = `${b.route || ''} ${b.headsign || ''} ${b.stop_name || ''} ${b.operator || ''}`.toLowerCase();
+          if (!hay.includes(qSearch)) return false;
+        }
         if (currentTab === 'all') {
           const tKey = `${b.service_date}|${b.trip_id}`;
           if (seenTripsAll.has(tKey)) return false;
