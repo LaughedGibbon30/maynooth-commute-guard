@@ -2772,20 +2772,52 @@ function getVoted() {
 
       const entries = Object.entries(lastRenderedStops);
       if (entries.length > 0) {
+        const clusters = [];
         entries.forEach(([sid, st]) => {
-          const sLat = st.stop_lat ?? st.lat;
-          const sLon = st.stop_lon ?? st.lon;
+          const sLat = st.stop_lat != null ? st.stop_lat : st.lat;
+          const sLon = st.stop_lon != null ? st.stop_lon : st.lon;
           if (sLat == null || sLon == null) return;
           const isStn = (st.stop_name || '').toLowerCase().includes('station');
           const label = isStn ? 'Station' : 'Campus';
+
+          let match = null;
+          for (const c of clusters) {
+            if (c.label !== label) continue;
+            const dLat = (c.lat - sLat) * 111132;
+            const dLon = (c.lon - sLon) * 66300;
+            if (Math.hypot(dLat, dLon) < 180) {
+              match = c;
+              break;
+            }
+          }
+
+          if (match) {
+            const n = match.items.length;
+            match.lat = (match.lat * n + sLat) / (n + 1);
+            match.lon = (match.lon * n + sLon) / (n + 1);
+            match.items.push({ sid, name: st.stop_name || label });
+          } else {
+            clusters.push({
+              label,
+              lat: sLat,
+              lon: sLon,
+              items: [{ sid, name: st.stop_name || label }]
+            });
+          }
+        });
+
+        clusters.forEach(c => {
           const icon = L.divIcon({
             className: '',
-            html: `<div class="stop-pin">${label}</div>`,
+            html: `<div class="stop-pin">${c.label}</div>`,
             iconSize: [52, 20],
             iconAnchor: [26, 10]
           });
-          L.marker([sLat, sLon], { icon })
-            .bindPopup(`<strong>${st.stop_name}</strong><br>Stop ID: ${sid}`)
+          const title = c.items[0].name;
+          const ids = c.items.map(it => it.sid).join(', ');
+          const countNote = c.items.length > 1 ? ` (${c.items.length} bays)` : '';
+          L.marker([c.lat, c.lon], { icon, zIndexOffset: -200 })
+            .bindPopup(`<strong>${title}</strong>${countNote}<br>Stop ID${c.items.length > 1 ? 's' : ''}: ${ids}`)
             .addTo(stopLayer);
         });
       } else {
