@@ -1850,6 +1850,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       overflow-x: visible !important;
     }
 
+    .stop-pin-wrap {
+      display: flex !important;
+      align-items: center;
+      justify-content: center;
+      background: transparent !important;
+      border: none !important;
+    }
+    .stop-pin {
+      display: inline-flex !important;
+      align-items: center;
+      justify-content: center;
+      width: auto !important;
+      white-space: nowrap;
+      padding: 2px 9px !important;
+      text-align: center;
+      line-height: 1.2;
+    }
   </style>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -2845,10 +2862,10 @@ function getVoted() {
           const isRail = c.label === 'Train Station';
           const bgStyle = isRail ? 'background:#0f172a;color:#38bdf8;border-color:#38bdf8;' : '';
           const icon = L.divIcon({
-            className: '',
+            className: 'stop-pin-wrap',
             html: `<div class="stop-pin" style="${bgStyle}">${c.label}</div>`,
-            iconSize: [78, 20],
-            iconAnchor: [39, 10]
+            iconSize: [110, 22],
+            iconAnchor: [55, 11]
           });
           const ids = c.items.map(it => it.sid).join(', ');
           const countNote = c.items.length > 1 ? ` (${c.items.length} stops)` : '';
