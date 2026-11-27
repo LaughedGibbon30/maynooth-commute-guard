@@ -1191,8 +1191,10 @@ def get_live_snapshot(force_refresh: bool = False) -> dict:
 
         result = {
             "updated_at": now.strftime("%H:%M:%S"),
+            "service_date": now.strftime("%Y-%m-%d"),
             "warning": None,
             "trains": serializable_trains,
+            "crowd_tallies": {k: dict(v) for k, v in CROWD_TALLY.items()},
             "buses": [{**b, "diagnostic": build_bus_diagnostic(b)} for b in upcoming_buses[:40]],
             "stops": LOOKUP.get("stops", {}),
             "analytics": analytics,
@@ -2009,6 +2011,8 @@ function getVoted() {
           try { localStorage.setItem(VOTED_KEY, JSON.stringify(voted)); } catch (e) {}
           const out = await res.json();
           if (latestData) {
+            if (!latestData.crowd_tallies) latestData.crowd_tallies = {};
+            latestData.crowd_tallies[vKey] = out.tally || { ARRIVED: 0, GHOST: 0 };
             if (latestData.buses) {
               latestData.buses.forEach(b => {
                 if (b.trip_id === tripId && b.service_date === serviceDate) {
@@ -2321,9 +2325,11 @@ function getVoted() {
         const xferKey = `${todayStr}|${xferTripId}`;
         const xferVote = voted[xferKey] ? voted[xferKey].verdict : '';
         const xferDisabled = xferVote ? 'disabled' : '';
+        const xferTally = (latestData.crowd_tallies && latestData.crowd_tallies[xferKey]) || { ARRIVED: 0, GHOST: 0 };
+        const xferCountColor = xferTally.GHOST > 0 ? '#fca5a5' : (xferTally.ARRIVED > 0 ? '#86efac' : '#cbd5e1');
         transferVerifyHtml = `
           <div class="hero-verify-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.12);flex-wrap:wrap;">
-            <span style="font-size:12px;color:#cbd5e1;font-weight:600;">Platform check:</span>
+            <span class="xfer-tally-label" style="font-size:12px;color:${xferCountColor};font-weight:600;">Platform check: ${xferTally.ARRIVED} caught • ${xferTally.GHOST} missed</span>
             <div class="verify-pills">
               <button type="button" class="btn btn-ok ${xferVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${xferDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','ARRIVED')">Caught train</button>
               <button type="button" class="btn btn-bad ${xferVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${xferDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','GHOST')">Missed train</button>
@@ -2428,12 +2434,15 @@ function getVoted() {
         const trDisabled = trVote ? 'disabled' : '';
         const trStatus = (tr.late_mins && tr.late_mins > 0) ? `DELAYED_${tr.late_mins}M` : 'ON_TIME';
         const trStopLabel = `Maynooth Station -> ${tr.destination || 'Train'}`;
+        const trTally = (latestData.crowd_tallies && latestData.crowd_tallies[trKey]) || { ARRIVED: 0, GHOST: 0 };
+        const trCountColor = trTally.GHOST > 0 ? '#fca5a5' : (trTally.ARRIVED > 0 ? '#86efac' : '#94a3b8');
         return `
         <div class="train-card ${idx === 0 ? 'train-primary' : 'train-secondary'}">
           ${idx === 0 ? '<div class="train-tag">Next Departure</div>' : ''}
           <div class="train-dest">To ${tr.destination}</div>
           <div class="train-meta">Dep ${tr.exp_depart} • Due in <strong>${tr.due_in}m</strong> ${tr.late_mins > 0 ? `(+${tr.late_mins}m late)` : ''}</div>
-          <div class="verify-pills" style="margin-top:8px;flex-wrap:wrap;">
+          <div class="train-tally-label" style="font-size:11.5px;color:${trCountColor};margin-top:6px;font-weight:600;">${trTally.ARRIVED} departed • ${trTally.GHOST} delayed/canceled</div>
+          <div class="verify-pills" style="margin-top:6px;flex-wrap:wrap;">
             <button type="button" class="btn btn-ok ${trVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${trDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','ARRIVED')">Departed</button>
             <button type="button" class="btn btn-bad ${trVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${trDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','GHOST')">Delayed / Canceled</button>
           </div>
@@ -2758,17 +2767,18 @@ function getVoted() {
       if (!mapVisible || !commuteMap || !stopLayer || !busLayer) return;
 
       stopLayer.clearLayers();
-      // Draw Maynooth Campus -> Town -> Station connection corridor (~8 min walk / 3 min bus)
+      // Draw MU Campus -> Main St -> Station Bus -> Train Station connection corridor
       L.polyline([
-        [53.3846, -6.6006],
-        [53.3812, -6.5915],
-        [53.3779, -6.5897]
+        [53.3821, -6.5988],
+        [53.3819, -6.5901],
+        [53.3797, -6.5890],
+        [53.3780, -6.5906]
       ], {
         color: '#64748b',
         weight: 3,
         opacity: 0.65,
         dashArray: '4, 6'
-      }).bindPopup('<strong>Maynooth Connection Corridor</strong><br>Campus to Station (~8 min walk)').addTo(stopLayer);
+      }).bindPopup('<strong>Maynooth Connection Corridor</strong><br>MU Campus to Train Station (~8 min walk)').addTo(stopLayer);
 
       const entries = Object.entries(lastRenderedStops);
       if (entries.length > 0) {
@@ -2777,15 +2787,39 @@ function getVoted() {
           const sLat = st.stop_lat != null ? st.stop_lat : st.lat;
           const sLon = st.stop_lon != null ? st.stop_lon : st.lon;
           if (sLat == null || sLon == null) return;
-          const isStn = (st.stop_name || '').toLowerCase().includes('station');
-          const label = isStn ? 'Station' : 'Campus';
+
+          // Exclude stops outside Maynooth town (e.g., Maynooth Road in Celbridge)
+          const distFromTown = Math.hypot((sLat - 53.3805) * 111132, (sLon - -6.5920) * 66300);
+          if (distFromTown > 2500) return;
+
+          const rawName = (st.stop_name || '').trim();
+          const lowName = rawName.toLowerCase();
+          let label = 'Main St';
+          let displayName = rawName || 'Maynooth Main St';
+
+          if (sid.includes('IR') || (Math.abs(sLat - 53.378038) < 0.0005 && Math.abs(sLon - -6.590566) < 0.0005)) {
+            label = 'Train Station';
+            displayName = 'Maynooth Train Station (Irish Rail)';
+          } else if (lowName.includes('station')) {
+            label = 'Station Bus';
+            displayName = 'Maynooth Station Bus Stops';
+          } else if (lowName.includes('university') || lowName.includes('campus')) {
+            label = 'MU Campus';
+            displayName = 'Maynooth University Campus';
+          } else if (lowName.includes('sc') || lowName.includes('shopping')) {
+            label = 'Maynooth SC';
+            displayName = 'Maynooth Shopping Centre';
+          } else {
+            label = 'Main St';
+            displayName = 'Maynooth Main Street';
+          }
 
           let match = null;
           for (const c of clusters) {
             if (c.label !== label) continue;
             const dLat = (c.lat - sLat) * 111132;
             const dLon = (c.lon - sLon) * 66300;
-            if (Math.hypot(dLat, dLon) < 180) {
+            if (Math.hypot(dLat, dLon) < 220) {
               match = c;
               break;
             }
@@ -2795,29 +2829,31 @@ function getVoted() {
             const n = match.items.length;
             match.lat = (match.lat * n + sLat) / (n + 1);
             match.lon = (match.lon * n + sLon) / (n + 1);
-            match.items.push({ sid, name: st.stop_name || label });
+            match.items.push({ sid, name: displayName });
           } else {
             clusters.push({
               label,
+              displayName,
               lat: sLat,
               lon: sLon,
-              items: [{ sid, name: st.stop_name || label }]
+              items: [{ sid, name: displayName }]
             });
           }
         });
 
         clusters.forEach(c => {
+          const isRail = c.label === 'Train Station';
+          const bgStyle = isRail ? 'background:#0f172a;color:#38bdf8;border-color:#38bdf8;' : '';
           const icon = L.divIcon({
             className: '',
-            html: `<div class="stop-pin">${c.label}</div>`,
-            iconSize: [52, 20],
-            iconAnchor: [26, 10]
+            html: `<div class="stop-pin" style="${bgStyle}">${c.label}</div>`,
+            iconSize: [78, 20],
+            iconAnchor: [39, 10]
           });
-          const title = c.items[0].name;
           const ids = c.items.map(it => it.sid).join(', ');
-          const countNote = c.items.length > 1 ? ` (${c.items.length} bays)` : '';
-          L.marker([c.lat, c.lon], { icon, zIndexOffset: -200 })
-            .bindPopup(`<strong>${title}</strong>${countNote}<br>Stop ID${c.items.length > 1 ? 's' : ''}: ${ids}`)
+          const countNote = c.items.length > 1 ? ` (${c.items.length} stops)` : '';
+          L.marker([c.lat, c.lon], { icon, zIndexOffset: isRail ? -150 : -220 })
+            .bindPopup(`<strong>${c.displayName}</strong>${countNote}<br>Stop ID${c.items.length > 1 ? 's' : ''}: ${ids}`)
             .addTo(stopLayer);
         });
       } else {
