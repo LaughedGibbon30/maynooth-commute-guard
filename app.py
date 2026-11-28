@@ -1940,7 +1940,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <details class="how-details">
         <summary>How transfer alerts work</summary>
         <div class="how-body">
-          Cross-checks TFI GTFS-Realtime vehicle GPS coordinates and trip updates against Irish Rail Maynooth departures every 45 seconds. Flags unannounced silent ghosts, calculates real bus-to-train transfer buffers, and logs curb-side commuter verifications.
+          Combines live TFI bus locations and timetable updates with Irish Rail Maynooth departures to calculate realistic station walk buffers, flag untracked or delayed services early, and share anonymized commuter arrival checks.
         </div>
       </details>
       <div class="pill-bar">
