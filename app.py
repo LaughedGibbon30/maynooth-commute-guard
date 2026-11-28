@@ -493,33 +493,33 @@ def build_bus_diagnostic(b: dict) -> str:
     ta = b.get("transfer_alert")
 
     if status == "CANCELED":
-        return "Operator officially marked this trip CANCELED in the live TFI feed."
+        return "Bus company canceled this trip."
     if status == "CROWD_CONFIRMED_GHOST":
-        return "Commuters at the stop confirmed this scheduled bus never arrived (crowd-verified ghost)."
+        return "Students at the stop reported this bus never showed up."
     if status == "GPS_FAULT_VERIFIED":
-        return "Commuters verified this bus arrived physically despite an offline onboard GPS transponder."
+        return "Students confirmed this bus arrived (its GPS tracker is just off)."
     if ta:
         buf = ta.get("buffer_mins", 1)
         dest = ta.get("train_dest", "Dublin")
-        return f"Bus delay cuts your Maynooth Station walk buffer to {buf} min \u2014 likely to miss the next {dest} train."
+        return f"Bus delay leaves only {buf} min to walk to the station \u2014 you may miss the {dest} train."
     if status == "SILENT_GHOST_RISK":
-        return f"No GPS signal detected {mso}+ mins after scheduled terminus departure \u2014 high silent-ghost risk."
+        return f"No live GPS signal {mso}+ min after start time \u2014 high chance this bus won't show."
     if status == "STALE_GPS":
-        return "Vehicle GPS transponder froze over 5 minutes ago \u2014 possible depot-parked or stalled bus."
+        return "Bus GPS hasn't moved in over 5 min \u2014 may be stuck or parked."
     if status == "STALLED_GHOST":
-        return "TFI delay prediction is abnormally stalled (+45m+ phantom ETA) \u2014 treat as high ghost risk."
+        return "App ETA is stuck (+45m late) \u2014 treat as a likely no-show."
     if status == "UNTRACKED_OPERATOR":
-        return "Operator does not broadcast live GPS telemetry on this route; rely on scheduled timetable."
+        return "This route doesn't share live GPS \u2014 go by the timetable."
     if dist_km is not None and gps_eta is not None and gps_eta >= mins_away + 5:
-        return f"Schedule claims due in {mins_away} min, but live GPS places the bus {dist_km} km away (~{gps_eta} min by road)."
+        return f"Timetable says {mins_away} min, but live GPS shows it {dist_km} km away (~{gps_eta} min drive)."
     if status == "HEAVY_DELAY" or delay_mins >= 8:
         dist_txt = f" ({dist_km} km away)" if dist_km is not None else ""
-        return f"Running {round(delay_mins, 1)} min behind schedule in live traffic{dist_txt}."
+        return f"Running {round(delay_mins, 1)} min late in traffic{dist_txt}."
     if status == "GPS_LIVE":
-        dist_txt = f"{dist_km} km away" if dist_km is not None else "active on route"
-        delay_txt = f"+{round(delay_mins, 1)} min delay" if delay_mins > 0 else "on schedule"
-        return f"Live GPS transponder active ({dist_txt}, {delay_txt})."
-    return "Scheduled service awaiting terminus departure or initial GPS login."
+        dist_txt = f"{dist_km} km away" if dist_km is not None else "on route"
+        delay_txt = f"+{round(delay_mins, 1)} min late" if delay_mins > 0 else "on time"
+        return f"Live GPS on ({dist_txt}, {delay_txt})."
+    return "Scheduled bus \u2014 hasn't left its starting stop yet."
 
 
 def parse_gtfs_time(service_date: datetime, time_str: str) -> datetime | None:
@@ -1889,7 +1889,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
       <div id="warnBanner" class="warn" style="display:none;margin-bottom:10px;padding:10px 12px;border-radius:10px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.4);color:#fde68a;font-size:0.82rem"></div>
       <div class="impact-strip" id="impactStrip">
-        <span>Loading cumulative reliability baseline...</span>
+        <span>Loading past bus reliability stats...</span>
       </div>
       <details class="how-details">
         <summary>How transfer alerts work</summary>
@@ -1910,9 +1910,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div id="heroGuardBanner" class="hero-banner hero-safe">
         <div class="hero-top">
           <span class="hero-pill">CONNECTION GUARD</span>
-          <span class="hero-meta">Live Telemetry</span>
+          <span class="hero-meta">Live Check</span>
         </div>
-        <div class="hero-msg">Evaluating live bus positions and Maynooth train departures...</div>
+        <div class="hero-msg">Checking live buses and Maynooth train times...</div>
       </div>
     <div class="section-title">Next trains departing Maynooth Station</div>
     <div class="train-strip" id="trainsBox"></div>
@@ -1925,7 +1925,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="map-legend">
               <span class="legend-item"><span class="legend-dot" style="background:#22c55e"></span>On time</span>
               <span class="legend-item"><span class="legend-dot" style="background:#f59e0b"></span>Late (4m+)</span>
-              <span class="legend-item"><span class="legend-dot" style="background:#ef4444"></span>Ghost / Suspect</span>
+              <span class="legend-item"><span class="legend-dot" style="background:#ef4444"></span>No GPS / Likely No-Show</span>
             </div>
           </div>
           <div class="map-controls">
@@ -2061,71 +2061,71 @@ function getVoted() {
 
     function statusBadge(b) {
       if (b.crowd.GHOST > 0 && ['SILENT_GHOST_RISK', 'CANCELED', 'STALLED_GHOST', 'SCHEDULED'].includes(b.status)) {
-        return `<span class="tag tag-ghost">CROWD CONFIRMED GHOST (${b.crowd.GHOST})</span>`;
+        return `<span class="tag tag-ghost">CONFIRMED NO-SHOW (${b.crowd.GHOST})</span>`;
       }
       if (b.crowd.ARRIVED > 0 && !b.has_gps) {
-        return `<span class="tag tag-delay">UNTRACKED BUS • GPS FAULT (${b.crowd.ARRIVED})</span>`;
+        return `<span class="tag tag-delay">ARRIVED \u2022 GPS OFF (${b.crowd.ARRIVED})</span>`;
       }
       if (b.crowd.ARRIVED > 0 && b.has_gps) {
-        return `<span class="tag tag-live">CROWD VERIFIED ARRIVED (${b.crowd.ARRIVED})</span>`;
+        return `<span class="tag tag-live">CONFIRMED ARRIVED (${b.crowd.ARRIVED})</span>`;
       }
-      if (b.status === 'UNTRACKED_OPERATOR') return '<span class="tag tag-sched">OPERATOR NO LIVE GPS</span>';
-      if (b.status === 'CANCELED') return '<span class="tag tag-ghost">OFFICIAL CANCELED</span>';
-      if (b.status === 'SILENT_GHOST_RISK') return '<span class="tag tag-ghost">SILENT GHOST RISK (NO GPS)</span>';
-      if (b.status === 'STALLED_GHOST') return '<span class="tag tag-ghost">STALLED / PHANTOM ETA</span>';
-      if (b.status === 'STALE_GPS') return '<span class="tag tag-ghost">FROZEN GPS (STALE PING)</span>';
-      const distTxt = (b.distance_km !== null && b.distance_km !== undefined) ? ` • ${b.distance_km} km away` : '';
+      if (b.status === 'UNTRACKED_OPERATOR') return '<span class="tag tag-sched">NO LIVE GPS ON ROUTE</span>';
+      if (b.status === 'CANCELED') return '<span class="tag tag-ghost">CANCELED</span>';
+      if (b.status === 'SILENT_GHOST_RISK') return '<span class="tag tag-ghost">NO GPS \u2022 LIKELY NO-SHOW</span>';
+      if (b.status === 'STALLED_GHOST') return '<span class="tag tag-ghost">STUCK ETA \u2022 LIKELY NO-SHOW</span>';
+      if (b.status === 'STALE_GPS') return '<span class="tag tag-ghost">GPS FROZEN (5M+ AGO)</span>';
+      const distTxt = (b.distance_km !== null && b.distance_km !== undefined) ? ` \u2022 ${b.distance_km} km away` : '';
       const lagTxt = (b.gps_eta_mins !== null && b.gps_eta_mins !== undefined && b.gps_eta_mins >= b.mins_away + 5)
-        ? ` (~${b.gps_eta_mins}m by GPS)`
+        ? ` (~${b.gps_eta_mins}m away)`
         : '';
       if (b.status === 'HEAVY_DELAY') return `<span class="tag tag-delay">+${b.delay_mins}m LATE${distTxt}${lagTxt}</span>`;
       if (b.status === 'GPS_LIVE') {
         const d = b.delay_mins > 0 ? ` (+${b.delay_mins}m)` : ' (On time)';
         return `<span class="tag tag-live">GPS LIVE${d}${distTxt}${lagTxt}</span>`;
       }
-      return '<span class="tag tag-sched">SCHEDULED (NO PING YET)</span>';
+      return '<span class="tag tag-sched">SCHEDULED (NOT STARTED)</span>';
     }
 
     function flowBadge(b) {
-      if (b.pickup_type === '1') return '<span class="tag tag-sched">INBOUND • DROP-OFF ONLY</span>';
-      if (b.drop_off_type === '1') return '<span class="tag tag-hist">OUTBOUND • PICK-UP ONLY</span>';
-      if (b.maynooth_flow === 'OUTBOUND') return '<span class="tag tag-hist">OUTBOUND • LEAVING MAYNOOTH</span>';
-      if (b.maynooth_flow === 'INBOUND') return '<span class="tag tag-sched">INBOUND • TO MAYNOOTH</span>';
-      return '<span class="tag tag-sched">THROUGH ROUTE</span>';
+      if (b.pickup_type === '1') return '<span class="tag tag-sched">DROP-OFF ONLY</span>';
+      if (b.drop_off_type === '1') return '<span class="tag tag-hist">PICK-UP ONLY</span>';
+      if (b.maynooth_flow === 'OUTBOUND') return '<span class="tag tag-hist">LEAVING MAYNOOTH</span>';
+      if (b.maynooth_flow === 'INBOUND') return '<span class="tag tag-sched">TO MAYNOOTH</span>';
+      return '<span class="tag tag-sched">PASSING THROUGH</span>';
     }
 
     function formatRole(role) {
-      if (role === 'TERMINUS') return '<span class="role-note">• Arriving Only (Terminates Here)</span>';
-      if (role === 'ORIGIN') return '• Starts Here';
-      return '• Through Stop';
+      if (role === 'TERMINUS') return '<span class="role-note">\u2022 Ends Here (Drop-off)</span>';
+      if (role === 'ORIGIN') return '\u2022 Starts Here';
+      return '\u2022 Passing Stop';
     }
 
     function ghostRiskBadge(b) {
       const highStatuses = ['CANCELED', 'SILENT_GHOST_RISK', 'CROWD_CONFIRMED_GHOST', 'STALE_GPS', 'STALLED_GHOST'];
       if (highStatuses.includes(b.status) || (b.crowd && b.crowd.GHOST > 0)) {
-        return '<span class="tag tag-risk-high">Ghost Risk: High</span>';
+        return '<span class="tag tag-risk-high">No-Show Risk: High</span>';
       }
       const histGhosts = (b.history && b.history.ghosts) ? b.history.ghosts : 0;
       const delayMins = Number(b.delay_mins || 0);
       if (b.status === 'HEAVY_DELAY' || delayMins >= 7 || histGhosts >= 5 || !b.has_gps) {
-        return '<span class="tag tag-risk-med">Ghost Risk: Medium</span>';
+        return '<span class="tag tag-risk-med">No-Show Risk: Medium</span>';
       }
-      return '<span class="tag tag-risk-low">Ghost Risk: Low</span>';
+      return '<span class="tag tag-risk-low">No-Show Risk: Low</span>';
     }
 
     function buildTfiComparison(b) {
       const highStatuses = ['CANCELED', 'SILENT_GHOST_RISK', 'CROWD_CONFIRMED_GHOST', 'STALE_GPS', 'STALLED_GHOST'];
       const delayMins = Math.round(Number(b.delay_mins || 0));
       if (b.status === 'CANCELED') {
-        return `<div class="tfi-compare"><strong>TFI Timetable:</strong> ${b.sched_time} • <strong>Guard:</strong> Officially canceled in live feed</div>`;
+        return `<div class="tfi-compare"><strong>Official app:</strong> ${b.sched_time} \u2022 <strong>Live check:</strong> Canceled</div>`;
       }
       if (highStatuses.includes(b.status)) {
         const tfiClaim = b.mins_away <= 1 ? 'Due' : `${b.sched_time}`;
-        return `<div class="tfi-compare"><strong>Timetable:</strong> ${tfiClaim} • <strong>Guard:</strong> High ghost risk (no active GPS ping)</div>`;
+        return `<div class="tfi-compare"><strong>Official app:</strong> ${tfiClaim} \u2022 <strong>Live check:</strong> No GPS (likely no-show)</div>`;
       }
       if (delayMins >= 3) {
         const tfiClaim = b.mins_away <= 1 ? 'Due' : `Sched ${b.sched_time}`;
-        return `<div class="tfi-compare"><strong>Timetable:</strong> ${tfiClaim} • <strong>Guard:</strong> Running +${delayMins} min late (Pred ${b.pred_time})</div>`;
+        return `<div class="tfi-compare"><strong>Official app:</strong> ${tfiClaim} \u2022 <strong>Real ETA:</strong> ${b.pred_time} (+${delayMins}m late)</div>`;
       }
       return '';
     }
@@ -2242,7 +2242,7 @@ function getVoted() {
       let cls = 'hero-safe';
       let pill = 'ALL CLEAR';
       let meta = 'Live Connection Guard';
-      let msg = `Monitoring ${buses.length} Maynooth bus services and ${trains.length} departing trains. No active connection risks detected.`;
+      let msg = `Tracking ${buses.length} Maynooth buses and ${trains.length} trains. All connections look good.`;
       let activeTransferCheck = null;
 
       // Priority 1: Check explicit transfer alerts (tight or missed train connections)
@@ -2257,7 +2257,7 @@ function getVoted() {
         const reason = riskyTransfer.status === 'CANCELED'
           ? 'officially canceled'
           : (ghostStatuses.includes(riskyTransfer.status)
-              ? 'flagged high ghost risk (no live GPS)'
+              ? 'missing live GPS (likely no-show)'
               : `running +${Math.round(riskyTransfer.delay_mins || 0)} min late`);
         const backupTxt = ta.backup_train ? ` Next safe option: ${ta.backup_train}.` : '';
         msg = `Route ${riskyTransfer.route} is ${reason}. Likely to miss the ${ta.train_dep} train to ${ta.train_dest}.${backupTxt}`;
@@ -2320,17 +2320,17 @@ function getVoted() {
             }
           } else if (ghostBus) {
             cls = 'hero-risk';
-            pill = 'GHOST BUS ALERT';
+            pill = 'NO-SHOW ALERT';
             meta = `Route ${ghostBus.route}`;
             const backupTxt = ghostBus.backup_bus ? ` Next option: ${ghostBus.backup_bus}.` : '';
-            msg = `Route ${ghostBus.route} (${ghostBus.sched_time} to ${ghostBus.headsign}) shows no live GPS signal.${backupTxt}`;
+            msg = `Route ${ghostBus.route} (${ghostBus.sched_time} to ${ghostBus.headsign}) has no live GPS signal and may not show.${backupTxt}`;
           }
         } else if (ghostBus) {
           cls = 'hero-risk';
-          pill = 'GHOST BUS ALERT';
+          pill = 'NO-SHOW ALERT';
           meta = `Route ${ghostBus.route}`;
           const backupTxt = ghostBus.backup_bus ? ` Next option: ${ghostBus.backup_bus}.` : '';
-          msg = `Route ${ghostBus.route} (${ghostBus.sched_time} to ${ghostBus.headsign}) shows no live GPS signal.${backupTxt}`;
+          msg = `Route ${ghostBus.route} (${ghostBus.sched_time} to ${ghostBus.headsign}) has no live GPS signal and may not show.${backupTxt}`;
         }
       }
 
@@ -2576,11 +2576,11 @@ function getVoted() {
             ${backupHtml}
             ${cleanDiag ? `<div class="diag-note ${['CANCELED','SILENT_GHOST_RISK','CROWD_CONFIRMED_GHOST','STALE_GPS','STALLED_GHOST'].includes(b.status) ? 'note-bad' : (['HEAVY_DELAY','GPS_FAULT_VERIFIED'].includes(b.status) ? 'note-warn' : '')}">${cleanDiag}${(b.bus_lat !== null && b.bus_lon !== null) ? ` <a href="#liveMap" class="map-inline-link" onclick="event.preventDefault();event.stopPropagation();focusBusOnMap('${b.trip_id}', true, ${b.bus_lat ?? 'null'}, ${b.bus_lon ?? 'null'})">View on map</a>` : ''}</div>` : ''}
             <details class="card-details" onclick="event.stopPropagation()">
-              <summary>Route history & GPS details</summary>
+              <summary>Past reliability & live location</summary>
               <div class="card-details-body">
-                <div><strong>Operator:</strong> ${b.operator} (${isTerminating ? 'Drop-off / Terminates' : 'Boarding stop'})</div>
+                <div><strong>Bus company:</strong> ${b.operator} (${isTerminating ? 'Drop-off only' : 'Pick-up stop'})</div>
                 <div><strong>Live GPS:</strong> ${distInfo} • Scheduled ${b.sched_time}</div>
-                <div><strong>Recent track record:</strong> ${histInfo}</div>
+                <div><strong>Past record:</strong> ${histInfo}</div>
               </div>
             </details>
             <div class="verify-bar" onclick="event.stopPropagation()">
