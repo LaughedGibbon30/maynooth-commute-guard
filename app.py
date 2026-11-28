@@ -1867,6 +1867,42 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       text-align: center;
       line-height: 1.2;
     }
+    .walk-toggle {
+      display: inline-flex;
+      align-items: center;
+      background: rgba(15, 23, 42, 0.75);
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .walk-opt {
+      background: transparent;
+      border: none;
+      color: #94a3b8;
+      font-size: 0.74rem;
+      font-weight: 700;
+      padding: 3px 7px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .walk-opt.active {
+      background: #0284c7;
+      color: #ffffff;
+    }
+    .refresh-btn.active-a11y {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #ffffff;
+    }
+    html.large-text {
+      font-size: 18.5px;
+    }
+    html.large-text .tag,
+    html.large-text .btn {
+      font-size: 0.84rem;
+      padding: 6px 11px;
+    }
   </style>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1883,8 +1919,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           <div class="sub" id="statusLine" style="margin-top:4px">Connecting to live TFI & Irish Rail feeds...</div>
         </div>
         <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px">
-          <span class="brand-badge">NTA Smarter Travel</span>
-          <button class="refresh-btn" type="button" onclick="loadData()">Refresh</button>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span class="brand-badge">NTA Smarter Travel</span>
+            <button class="refresh-btn" type="button" onclick="loadData()">Refresh</button>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+            <div class="walk-toggle" role="group" aria-label="Walk time to Maynooth Station">
+              <span style="font-size:0.72rem;color:#94a3b8;padding:0 4px">Walk:</span>
+              <button type="button" id="walk3Btn" class="walk-opt active" aria-pressed="true" onclick="setWalkBuffer(3)">3m</button>
+              <button type="button" id="walk6Btn" class="walk-opt" aria-pressed="false" onclick="setWalkBuffer(6)">6m</button>
+            </div>
+            <button type="button" id="largeTextBtn" class="refresh-btn" aria-pressed="false" onclick="toggleLargeText()" title="Increase text size">Aa+</button>
+          </div>
         </div>
       </div>
       <div id="warnBanner" class="warn" style="display:none;margin-bottom:10px;padding:10px 12px;border-radius:10px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.4);color:#fde68a;font-size:0.82rem"></div>
@@ -2228,6 +2274,44 @@ function getVoted() {
       return h * 60 + m;
     }
 
+    function getWalkBuffer() {
+      const saved = Number(localStorage.getItem('mcg_walk_buffer'));
+      return saved === 6 ? 6 : 3;
+    }
+
+    function setWalkBuffer(mins) {
+      const val = mins === 6 ? 6 : 3;
+      localStorage.setItem('mcg_walk_buffer', String(val));
+      const b3 = document.getElementById('walk3Btn');
+      const b6 = document.getElementById('walk6Btn');
+      if (b3) { b3.classList.toggle('active', val === 3); b3.setAttribute('aria-pressed', String(val === 3)); }
+      if (b6) { b6.classList.toggle('active', val === 6); b6.setAttribute('aria-pressed', String(val === 6)); }
+      if (typeof renderHeroBanner === 'function') renderHeroBanner();
+    }
+
+    function toggleLargeText() {
+      const on = document.documentElement.classList.toggle('large-text');
+      localStorage.setItem('mcg_large_text', on ? '1' : '0');
+      const btn = document.getElementById('largeTextBtn');
+      if (btn) {
+        btn.classList.toggle('active-a11y', on);
+        btn.setAttribute('aria-pressed', String(on));
+      }
+    }
+
+    (function initA11yPrefs() {
+      if (localStorage.getItem('mcg_large_text') === '1') {
+        document.documentElement.classList.add('large-text');
+        const btn = document.getElementById('largeTextBtn');
+        if (btn) { btn.classList.add('active-a11y'); btn.setAttribute('aria-pressed', 'true'); }
+      }
+      const w = getWalkBuffer();
+      const b3 = document.getElementById('walk3Btn');
+      const b6 = document.getElementById('walk6Btn');
+      if (b3) { b3.classList.toggle('active', w === 3); b3.setAttribute('aria-pressed', String(w === 3)); }
+      if (b6) { b6.classList.toggle('active', w === 6); b6.setAttribute('aria-pressed', String(w === 6)); }
+    })();
+
     function renderHeroBanner() {
       const box = document.getElementById('heroGuardBanner');
       if (!box || !latestData) return;
@@ -2245,20 +2329,24 @@ function getVoted() {
       let msg = `Tracking ${buses.length} Maynooth buses and ${trains.length} trains. All connections look good.`;
       let activeTransferCheck = null;
 
-      // Priority 1: Check explicit transfer alerts (tight or missed train connections)
-      const riskyTransfer = buses.find(b => b.transfer_alert && (ghostStatuses.includes(b.status) || b.transfer_alert.buffer_mins <= 2));
-      const tightTransfer = buses.find(b => b.transfer_alert && b.transfer_alert.buffer_mins > 2 && b.transfer_alert.buffer_mins <= 5);
+      const walkReq = getWalkBuffer();
+
+      // Priority 1: Check explicit transfer alerts using the user's chosen walk time (3m or 6m)
+      const riskyTransfer = buses.find(b => b.transfer_alert && (ghostStatuses.includes(b.status) || b.transfer_alert.buffer_mins < walkReq));
+      const tightTransfer = buses.find(b => b.transfer_alert && b.transfer_alert.buffer_mins >= walkReq && b.transfer_alert.buffer_mins <= walkReq + 2);
 
       if (riskyTransfer) {
         const ta = riskyTransfer.transfer_alert;
         cls = 'hero-risk';
         pill = 'CONNECTION AT RISK';
-        meta = `Route ${riskyTransfer.route} to Train`;
+        meta = `Route ${riskyTransfer.route} (${walkReq}m walk)`;
         const reason = riskyTransfer.status === 'CANCELED'
           ? 'officially canceled'
           : (ghostStatuses.includes(riskyTransfer.status)
               ? 'missing live GPS (likely no-show)'
-              : `running +${Math.round(riskyTransfer.delay_mins || 0)} min late`);
+              : (ta.buffer_mins < walkReq && (riskyTransfer.delay_mins || 0) < 3
+                  ? `only leaves ${ta.buffer_mins} min (under your ${walkReq} min walk setting)`
+                  : `running +${Math.round(riskyTransfer.delay_mins || 0)} min late (${ta.buffer_mins} min gap vs ${walkReq} min walk)`));
         const backupTxt = ta.backup_train ? ` Next safe option: ${ta.backup_train}.` : '';
         msg = `Route ${riskyTransfer.route} is ${reason}. Likely to miss the ${ta.train_dep} train to ${ta.train_dest}.${backupTxt}`;
         activeTransferCheck = {
@@ -2271,8 +2359,8 @@ function getVoted() {
         const ta = tightTransfer.transfer_alert;
         cls = 'hero-warn';
         pill = 'TIGHT CONNECTION';
-        meta = `${ta.buffer_mins} min buffer`;
-        msg = `Route ${tightTransfer.route} predicted at ${tightTransfer.pred_time}, leaving a ${ta.buffer_mins} min buffer for the ${ta.train_dep} train to ${ta.train_dest}.`;
+        meta = `${ta.buffer_mins}m gap (${walkReq}m walk)`;
+        msg = `Route ${tightTransfer.route} arrives ${tightTransfer.pred_time}, leaving ${ta.buffer_mins} min for the ${ta.train_dep} train to ${ta.train_dest} (${walkReq} min walk).`;
         activeTransferCheck = {
           busRoute: tightTransfer.route,
           trainDep: ta.train_dep,
@@ -2293,7 +2381,7 @@ function getVoted() {
             if (bMins !== null && tMins !== null) {
               let diff = tMins - bMins;
               if (diff < -720) diff += 1440;
-              if (diff >= 3 && diff <= 40) {
+              if (diff >= 1 && diff <= 40) {
                 matchedTrain = tr;
                 buffer = diff;
                 break;
@@ -2301,11 +2389,22 @@ function getVoted() {
             }
           }
           if (matchedTrain && buffer !== null) {
-            if (buffer <= 5) {
+            if (buffer < walkReq) {
+              cls = 'hero-risk';
+              pill = 'CONNECTION AT RISK';
+              meta = `${buffer}m gap (need ${walkReq}m)`;
+              msg = `Route ${nextBus.route} arrives ${nextBus.pred_time}, leaving ${buffer} min for the ${matchedTrain.exp_depart} train to ${matchedTrain.destination} (under your ${walkReq} min walk setting).`;
+              activeTransferCheck = {
+                busRoute: nextBus.route,
+                trainDep: matchedTrain.exp_depart,
+                trainDest: matchedTrain.destination,
+                status: 'CONNECTION_AT_RISK'
+              };
+            } else if (buffer <= walkReq + 2) {
               cls = 'hero-warn';
               pill = 'TIGHT CONNECTION';
-              meta = `${buffer} min buffer`;
-              msg = `Route ${nextBus.route} arrives ${nextBus.pred_time}, train to ${matchedTrain.destination} departs ${matchedTrain.exp_depart} (${buffer} min buffer).`;
+              meta = `${buffer}m gap (${walkReq}m walk)`;
+              msg = `Route ${nextBus.route} arrives ${nextBus.pred_time}, train to ${matchedTrain.destination} departs ${matchedTrain.exp_depart} (${buffer} min buffer, ${walkReq}m walk).`;
               activeTransferCheck = {
                 busRoute: nextBus.route,
                 trainDep: matchedTrain.exp_depart,
