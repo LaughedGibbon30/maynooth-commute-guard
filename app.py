@@ -2287,6 +2287,7 @@ function getVoted() {
       if (b3) { b3.classList.toggle('active', val === 3); b3.setAttribute('aria-pressed', String(val === 3)); }
       if (b6) { b6.classList.toggle('active', val === 6); b6.setAttribute('aria-pressed', String(val === 6)); }
       if (typeof renderHeroBanner === 'function') renderHeroBanner();
+      if (typeof render === 'function') render();
     }
 
     function toggleLargeText() {
@@ -2617,9 +2618,41 @@ function getVoted() {
           etaHtml = `<div class="eta-mins">${b.pred_time}</div><div class="eta-clock">${minsTxt} • Sched ${b.sched_time}</div>`;
         }
 
-        const transferHtml = b.transfer_alert
-          ? `<div class="transfer-box"><strong>Tight train connection:</strong> ${b.transfer_alert.buffer_mins} min buffer for ${b.transfer_alert.train_dep} to ${b.transfer_alert.train_dest}${b.transfer_alert.backup_train ? `<br><em>${b.transfer_alert.backup_train}</em>` : ''}</div>`
-          : '';
+        const transferHtml = (() => {
+          const walkReq = typeof getWalkBuffer === 'function' ? getWalkBuffer() : 3;
+          const isGhost = ['CANCELED', 'SILENT_GHOST_RISK', 'CROWD_CONFIRMED_GHOST', 'STALE_GPS', 'STALLED_GHOST'].includes(b.status);
+          if (b.transfer_alert) {
+            const buf = Number(b.transfer_alert.buffer_mins);
+            const backupNote = b.transfer_alert.backup_train ? `<br><em>${b.transfer_alert.backup_train}</em>` : '';
+            if (isGhost || buf < walkReq) {
+              return `<div class="transfer-box" style="background:rgba(239,68,68,0.14);border-color:rgba(239,68,68,0.45);color:#fecaca;"><strong>Connection at risk (${walkReq}m walk):</strong> ${buf} min gap for ${b.transfer_alert.train_dep} to ${b.transfer_alert.train_dest}${backupNote}</div>`;
+            }
+            if (buf <= walkReq + 2) {
+              return `<div class="transfer-box"><strong>Tight train connection (${walkReq}m walk):</strong> ${buf} min gap for ${b.transfer_alert.train_dep} to ${b.transfer_alert.train_dest}${backupNote}</div>`;
+            }
+            return `<div class="transfer-box" style="background:rgba(34,197,94,0.12);border-color:rgba(34,197,94,0.35);color:#bbf7d0;"><strong>Connection comfortable (${walkReq}m walk):</strong> ${buf} min gap for ${b.transfer_alert.train_dep} to ${b.transfer_alert.train_dest}</div>`;
+          }
+          if (b.pickup_type !== '1' && b.stop_role !== 'TERMINUS' && latestData && Array.isArray(latestData.trains) && latestData.trains.length > 0 && typeof hhmmToMins === 'function') {
+            const bMins = hhmmToMins(b.pred_time);
+            if (bMins !== null) {
+              for (const tr of latestData.trains) {
+                const tMins = hhmmToMins(tr.exp_depart);
+                if (tMins !== null) {
+                  let diff = tMins - bMins;
+                  if (diff < -720) diff += 1440;
+                  if (diff >= 1 && diff <= walkReq + 2) {
+                    if (isGhost || diff < walkReq) {
+                      return `<div class="transfer-box" style="background:rgba(239,68,68,0.14);border-color:rgba(239,68,68,0.45);color:#fecaca;"><strong>Connection at risk (${walkReq}m walk):</strong> ${diff} min gap for ${tr.exp_depart} to ${tr.destination}</div>`;
+                    }
+                    return `<div class="transfer-box"><strong>Tight train connection (${walkReq}m walk):</strong> ${diff} min gap for ${tr.exp_depart} to ${tr.destination}</div>`;
+                  }
+                  if (diff > walkReq + 2) break;
+                }
+              }
+            }
+          }
+          return '';
+        })();
 
         const backupHtml = b.backup_bus
           ? `<div class="backup-box"><strong>Next alternative:</strong> ${b.backup_bus}</div>`
