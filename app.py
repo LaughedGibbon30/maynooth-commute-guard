@@ -118,6 +118,14 @@ SEEN_DELAY_TRIPS: set[tuple[str, str]] = set()
 SUMMARY_STATE: dict[tuple[str, str, str], dict] = {}
 
 
+_LAST_GIST_FILE_HASHES: dict[str, str] = {}
+
+
+def _gist_text_hash(text: str) -> str:
+    import hashlib
+    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+
+
 def sync_from_gist():
     if not (GIST_ID and GITHUB_TOKEN):
         return
@@ -131,16 +139,30 @@ def sync_from_gist():
             return
         files = resp.json().get("files", {})
         for fname in ("baseline_events.csv", "transfer_alerts.csv", "crowd_reports.csv", "daily_summary.csv"):
-            remote_content = files.get(fname, {}).get("content", "")
+            fmeta = files.get(fname, {})
+            if not fmeta:
+                continue
+            remote_content = fmeta.get("content", "")
+            if fmeta.get("truncated") and fmeta.get("raw_url"):
+                raw_resp = HTTP.get(fmeta["raw_url"], timeout=15)
+                if raw_resp.ok:
+                    remote_content = raw_resp.text
+                else:
+                    print(f"Gist raw fetch skipped for {fname}: HTTP {raw_resp.status_code}")
+                    continue
             if not remote_content.strip():
                 continue
             local_path = Path("data") / fname
-            local_lines = len(local_path.read_text(encoding="utf-8").splitlines()) if local_path.exists() else 0
+            local_text = local_path.read_text(encoding="utf-8") if local_path.exists() else ""
+            local_lines = len(local_text.splitlines()) if local_text else 0
             remote_lines = len(remote_content.splitlines())
             if remote_lines > local_lines:
                 local_path.parent.mkdir(parents=True, exist_ok=True)
                 local_path.write_text(remote_content, encoding="utf-8")
+                _LAST_GIST_FILE_HASHES[fname] = _gist_text_hash(remote_content)
                 print(f"Restored {fname} from Gist ({remote_lines} lines).")
+            elif remote_lines == local_lines and local_text:
+                _LAST_GIST_FILE_HASHES[fname] = _gist_text_hash(local_text)
     except Exception as exc:
         print(f"Gist restore note: {exc}")
 
@@ -150,15 +172,21 @@ def sync_to_gist(force: bool = False):
     if not (GIST_ID and GITHUB_TOKEN):
         return
     now_ts = time.time()
-    if not force and (now_ts - LAST_GIST_SYNC < 120):
+    if not force and (now_ts - LAST_GIST_SYNC < 1800):
         return
     try:
         payload_files = {}
+        pending_hashes = {}
         for fname in ("baseline_events.csv", "transfer_alerts.csv", "crowd_reports.csv", "daily_summary.csv"):
             fpath = Path("data") / fname
             if fpath.exists() and fpath.stat().st_size > 0:
-                payload_files[fname] = {"content": fpath.read_text(encoding="utf-8")}
+                content = fpath.read_text(encoding="utf-8")
+                digest = _gist_text_hash(content)
+                if _LAST_GIST_FILE_HASHES.get(fname) != digest:
+                    payload_files[fname] = {"content": content}
+                    pending_hashes[fname] = digest
         if not payload_files:
+            LAST_GIST_SYNC = now_ts
             return
         headers = {
             "Authorization": f"Bearer {GITHUB_TOKEN}",
@@ -170,9 +198,13 @@ def sync_to_gist(force: bool = False):
             json={"files": payload_files},
             timeout=12,
         )
+        LAST_GIST_SYNC = now_ts
         if resp.ok:
-            LAST_GIST_SYNC = now_ts
+            _LAST_GIST_FILE_HASHES.update(pending_hashes)
+        else:
+            print(f"Gist backup HTTP {resp.status_code}; backing off 30 min.")
     except Exception as exc:
+        LAST_GIST_SYNC = now_ts
         print(f"Gist backup note: {exc}")
 
 
@@ -185,6 +217,10 @@ def load_initial_state():
                 verdict = row.get("verdict", "")
                 if verdict in CROWD_TALLY[key]:
                     CROWD_TALLY[key][verdict] += 1
+                elif verdict == "UNDO_ARRIVED":
+                    CROWD_TALLY[key]["ARRIVED"] = max(0, CROWD_TALLY[key]["ARRIVED"] - 1)
+                elif verdict == "UNDO_GHOST":
+                    CROWD_TALLY[key]["GHOST"] = max(0, CROWD_TALLY[key]["GHOST"] - 1)
 
     if EVENTS_CSV.exists():
         with EVENTS_CSV.open("r", encoding="utf-8", newline="") as f:
@@ -356,14 +392,25 @@ def compute_phase2_analytics() -> dict:
             for row in csv.DictReader(f):
                 verdict = row.get("verdict", "")
                 api_st = row.get("api_status", "")
-                totals["crowd_total"] += 1
+                is_gps_fault = api_st in ("SILENT_GHOST_RISK", "SCHEDULED", "STALLED_GHOST")
                 if verdict == "GHOST":
+                    totals["crowd_total"] += 1
                     totals["crowd_confirmed_ghosts"] += 1
                 elif verdict == "ARRIVED":
-                    if api_st in ("SILENT_GHOST_RISK", "SCHEDULED", "STALLED_GHOST"):
+                    totals["crowd_total"] += 1
+                    if is_gps_fault:
                         totals["crowd_gps_faults"] += 1
                     else:
                         totals["crowd_verified_arrived"] += 1
+                elif verdict == "UNDO_GHOST":
+                    totals["crowd_total"] = max(0, totals["crowd_total"] - 1)
+                    totals["crowd_confirmed_ghosts"] = max(0, totals["crowd_confirmed_ghosts"] - 1)
+                elif verdict == "UNDO_ARRIVED":
+                    totals["crowd_total"] = max(0, totals["crowd_total"] - 1)
+                    if is_gps_fault:
+                        totals["crowd_gps_faults"] = max(0, totals["crowd_gps_faults"] - 1)
+                    else:
+                        totals["crowd_verified_arrived"] = max(0, totals["crowd_verified_arrived"] - 1)
 
     route_eval_map = defaultdict(int)
     route_clean_map = defaultdict(int)
@@ -519,6 +566,12 @@ def build_bus_diagnostic(b: dict) -> str:
         dist_txt = f"{dist_km} km away" if dist_km is not None else "on route"
         delay_txt = f"+{round(delay_mins, 1)} min late" if delay_mins > 0 else "on time"
         return f"Live GPS on ({dist_txt}, {delay_txt})."
+    if b.get("trip_started"):
+        mso_raw = int(b.get("mins_since_origin", 0) or 0)
+        delay_txt = f" (+{round(delay_mins, 1)} min on timetable)" if delay_mins > 0 else ""
+        if mso_raw > 0:
+            return f"Past start time ({mso_raw} min ago) \u2014 no live GPS signal yet{delay_txt}; go by the timetable."
+        return f"Due to start now \u2014 no live GPS signal yet{delay_txt}; go by the timetable."
     return "Scheduled bus \u2014 hasn't left its starting stop yet."
 
 
@@ -1158,6 +1211,7 @@ def get_live_snapshot(force_refresh: bool = False) -> dict:
                 "bus_lat": round((live_gps_coords.get(tid) or live_gps_coords_fallback.get(fb_key))[0], 6) if (live_gps_coords.get(tid) or live_gps_coords_fallback.get(fb_key)) else None,
                 "bus_lon": round((live_gps_coords.get(tid) or live_gps_coords_fallback.get(fb_key))[1], 6) if (live_gps_coords.get(tid) or live_gps_coords_fallback.get(fb_key)) else None,
                 "mins_since_origin": max(0, int(round(mins_since_origin))),
+                "trip_started": mins_since_origin >= 0,
                 "status": status,
                 "transfer_alert": transfer_alert,
                 "crowd": dict(tally),
@@ -2049,10 +2103,19 @@ function getVoted() {
     async function sendVerify(tripId, serviceDate, route, stopName, status, verdict) {
       const vKey = `${serviceDate}|${tripId}`;
       const voted = getVoted();
-      if (voted[vKey]) {
-        showToast('Already verified this service on this device');
+      const rawPrev = voted[vKey];
+      const prevVerdict = rawPrev ? (typeof rawPrev === 'string' ? rawPrev : (rawPrev.verdict || '')) : '';
+      const prevStatus = (rawPrev && typeof rawPrev === 'object' && rawPrev.api_status) ? rawPrev.api_status : status;
+      const isUndo = (verdict === 'UNDO') || (prevVerdict && verdict === prevVerdict);
+      const sendVerdict = isUndo ? 'UNDO' : verdict;
+      if (isUndo && !prevVerdict) {
         return;
       }
+      window._mcgPendingVotes = window._mcgPendingVotes || {};
+      if (window._mcgPendingVotes[vKey]) {
+        return;
+      }
+      window._mcgPendingVotes[vKey] = true;
       try {
         const res = await fetch('/api/verify', {
           method: 'POST',
@@ -2063,16 +2126,23 @@ function getVoted() {
             route: route,
             stop_name: stopName,
             api_status: status,
-            verdict: verdict
+            prev_verdict: prevVerdict,
+            prev_api_status: prevStatus,
+            verdict: sendVerdict
           })
         });
         if (res.ok) {
-          const nowObj = new Date();
-          const hh = String(nowObj.getHours()).padStart(2, '0');
-          const mm = String(nowObj.getMinutes()).padStart(2, '0');
-          voted[vKey] = { verdict: verdict, time: `${hh}:${mm}` };
-          try { localStorage.setItem(VOTED_KEY, JSON.stringify(voted)); } catch (e) {}
           const out = await res.json();
+          if (isUndo) {
+            delete voted[vKey];
+          } else {
+            const nowObj = new Date();
+            const hh = String(nowObj.getHours()).padStart(2, '0');
+            const mm = String(nowObj.getMinutes()).padStart(2, '0');
+            voted[vKey] = { verdict: verdict, time: `${hh}:${mm}`, api_status: status };
+          }
+          try { localStorage.setItem(VOTED_KEY, JSON.stringify(voted)); } catch (e) {}
+          const delta = (typeof out.delta === 'number') ? out.delta : (isUndo ? -1 : (prevVerdict ? 0 : 1));
           if (latestData) {
             if (!latestData.crowd_tallies) latestData.crowd_tallies = {};
             latestData.crowd_tallies[vKey] = out.tally || { ARRIVED: 0, GHOST: 0 };
@@ -2084,24 +2154,33 @@ function getVoted() {
               });
             }
             if (latestData.analytics && latestData.analytics.totals && typeof latestData.analytics.totals.crowd_reports === 'number') {
-              latestData.analytics.totals.crowd_reports += 1;
+              latestData.analytics.totals.crowd_reports = Math.max(0, latestData.analytics.totals.crowd_reports + delta);
             }
             if (latestData.stats && typeof latestData.stats.verifications === 'number') {
-              latestData.stats.verifications += 1;
+              latestData.stats.verifications = Math.max(0, latestData.stats.verifications + delta);
             }
             render();
           }
           const rStr = String(route || '');
-          let toastMsg = verdict === 'ARRIVED' ? 'Logged: Bus Arrived' : 'Logged: Ghost Bus';
-          if (rStr.startsWith('Transfer ')) {
-            toastMsg = verdict === 'ARRIVED' ? 'Logged: Caught Train' : 'Logged: Missed Train';
-          } else if (rStr === 'Irish Rail') {
-            toastMsg = verdict === 'ARRIVED' ? 'Logged: Train Departed' : 'Logged: Train Delayed / Canceled';
+          let toastMsg;
+          if (isUndo) {
+            toastMsg = 'Vote canceled';
+          } else {
+            const verb = prevVerdict ? 'Switched to' : 'Logged';
+            if (rStr.startsWith('Transfer ')) {
+              toastMsg = verdict === 'ARRIVED' ? `${verb}: Caught Train` : `${verb}: Missed Train`;
+            } else if (rStr === 'Irish Rail') {
+              toastMsg = verdict === 'ARRIVED' ? `${verb}: Train Departed` : `${verb}: Train Delayed / Canceled`;
+            } else {
+              toastMsg = verdict === 'ARRIVED' ? `${verb}: Bus Arrived` : `${verb}: Ghost Bus`;
+            }
           }
           showToast(toastMsg);
         }
       } catch (e) {
         showToast('Network error saving report');
+      } finally {
+        delete window._mcgPendingVotes[vKey];
       }
     }
 
@@ -2128,6 +2207,10 @@ function getVoted() {
       if (b.status === 'GPS_LIVE') {
         const d = b.delay_mins > 0 ? ` (+${b.delay_mins}m)` : ' (On time)';
         return `<span class="tag tag-live">GPS LIVE${d}${distTxt}${lagTxt}</span>`;
+      }
+      if (b.trip_started) {
+        const dTxt = b.delay_mins > 0 ? ` (+${b.delay_mins}m)` : '';
+        return `<span class="tag tag-sched">TIMETABLE ACTIVE (NO GPS)${dTxt}</span>`;
       }
       return '<span class="tag tag-sched">SCHEDULED (NOT STARTED)</span>';
     }
@@ -2440,16 +2523,18 @@ function getVoted() {
         const xferRoute = `Transfer ${activeTransferCheck.busRoute} -> ${activeTransferCheck.trainDep}`;
         const xferTripId = `xfer|${activeTransferCheck.busRoute}|${activeTransferCheck.trainDep}|${activeTransferCheck.trainDest}`;
         const xferKey = `${todayStr}|${xferTripId}`;
-        const xferVote = voted[xferKey] ? voted[xferKey].verdict : '';
-        const xferDisabled = xferVote ? 'disabled' : '';
+        const rawXferVote = voted[xferKey];
+        const xferVote = rawXferVote ? (typeof rawXferVote === 'string' ? rawXferVote : (rawXferVote.verdict || '')) : '';
+        const xferDisabled = '';
         const xferTally = (latestData.crowd_tallies && latestData.crowd_tallies[xferKey]) || { ARRIVED: 0, GHOST: 0 };
         const xferCountColor = xferTally.GHOST > 0 ? '#fca5a5' : (xferTally.ARRIVED > 0 ? '#86efac' : '#cbd5e1');
         transferVerifyHtml = `
           <div class="hero-verify-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.12);flex-wrap:wrap;">
             <span class="xfer-tally-label" style="font-size:12px;color:${xferCountColor};font-weight:600;">Platform check: ${xferTally.ARRIVED} caught • ${xferTally.GHOST} missed</span>
             <div class="verify-pills">
-              <button type="button" class="btn btn-ok ${xferVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${xferDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','ARRIVED')">Caught train</button>
-              <button type="button" class="btn btn-bad ${xferVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${xferDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','GHOST')">Missed train</button>
+              <button type="button" class="btn btn-ok ${xferVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${xferDisabled} title="${xferVote === 'ARRIVED' ? 'Tap again to undo' : (xferVote === 'GHOST' ? 'Tap to switch' : '')}" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','ARRIVED')">${xferVote === 'ARRIVED' ? '✓ ' : ''}Caught train</button>
+              <button type="button" class="btn btn-bad ${xferVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${xferDisabled} title="${xferVote === 'GHOST' ? 'Tap again to undo' : (xferVote === 'ARRIVED' ? 'Tap to switch' : '')}" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','GHOST')">${xferVote === 'GHOST' ? '✓ ' : ''}Missed train</button>
+              ${xferVote ? `<button type="button" class="btn" style="background:transparent;border:1px solid rgba(148,163,184,0.45);color:#cbd5e1;" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','UNDO')">Undo</button>` : ''}
             </div>
           </div>
         `;
@@ -2547,8 +2632,9 @@ function getVoted() {
       trainsBox.innerHTML = latestData.trains.map((tr, idx) => {
         const schedDep = String(tr.sched_depart || tr.exp_depart || '');
         const trKey = `${todayTrainDate}|${schedDep}`;
-        const trVote = voted[trKey] ? voted[trKey].verdict : '';
-        const trDisabled = trVote ? 'disabled' : '';
+        const rawTrVote = voted[trKey];
+        const trVote = rawTrVote ? (typeof rawTrVote === 'string' ? rawTrVote : (rawTrVote.verdict || '')) : '';
+        const trDisabled = '';
         const trStatus = (tr.late_mins && tr.late_mins > 0) ? `DELAYED_${tr.late_mins}M` : 'ON_TIME';
         const trStopLabel = `Maynooth Station -> ${tr.destination || 'Train'}`;
         const trTally = (latestData.crowd_tallies && latestData.crowd_tallies[trKey]) || { ARRIVED: 0, GHOST: 0 };
@@ -2560,8 +2646,9 @@ function getVoted() {
           <div class="train-meta">Dep ${tr.exp_depart} • Due in <strong>${tr.due_in}m</strong> ${tr.late_mins > 0 ? `(+${tr.late_mins}m late)` : ''}</div>
           <div class="train-tally-label" style="font-size:11.5px;color:${trCountColor};margin-top:6px;font-weight:600;">${trTally.ARRIVED} departed • ${trTally.GHOST} delayed/canceled</div>
           <div class="verify-pills" style="margin-top:6px;flex-wrap:wrap;">
-            <button type="button" class="btn btn-ok ${trVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${trDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','ARRIVED')">Departed</button>
-            <button type="button" class="btn btn-bad ${trVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${trDisabled} onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','GHOST')">Delayed / Canceled</button>
+            <button type="button" class="btn btn-ok ${trVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${trDisabled} title="${trVote === 'ARRIVED' ? 'Tap again to undo' : (trVote === 'GHOST' ? 'Tap to switch' : '')}" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','ARRIVED')">${trVote === 'ARRIVED' ? '✓ ' : ''}Departed</button>
+            <button type="button" class="btn btn-bad ${trVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${trDisabled} title="${trVote === 'GHOST' ? 'Tap again to undo' : (trVote === 'ARRIVED' ? 'Tap to switch' : '')}" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','GHOST')">${trVote === 'GHOST' ? '✓ ' : ''}Delayed / Canceled</button>
+            ${trVote ? `<button type="button" class="btn" style="background:transparent;border:1px solid rgba(148,163,184,0.45);color:#cbd5e1;" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','UNDO')">Undo</button>` : ''}
           </div>
         </div>
       `;
@@ -2674,8 +2761,8 @@ function getVoted() {
         const rawVote = voted[vKey];
         const userVote = rawVote ? (typeof rawVote === 'string' ? rawVote : rawVote.verdict) : null;
         const voteTime = (rawVote && typeof rawVote === 'object' && rawVote.time) ? rawVote.time : null;
-        const arrivedDisabled = (isCanceled || userVote) ? 'disabled' : '';
-        const ghostDisabled = (isTerminating || userVote) ? 'disabled' : '';
+        const arrivedDisabled = isCanceled ? 'disabled' : '';
+        const ghostDisabled = isTerminating ? 'disabled' : '';
 
         let crowdSummary = 'At the stop?';
         if (b.crowd.ARRIVED > 0) {
@@ -2718,8 +2805,9 @@ function getVoted() {
             <div class="verify-bar" onclick="event.stopPropagation()">
               <span class="verify-label">${crowdSummary}</span>
               <div class="verify-pills">
-                <button class="btn btn-ok ${userVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${arrivedDisabled} onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','ARRIVED')">Arrived (${b.crowd.ARRIVED})</button>
-                <button class="btn btn-bad ${userVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${ghostDisabled} onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','GHOST')">No-show (${b.crowd.GHOST})</button>
+                <button class="btn btn-ok ${userVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${arrivedDisabled} title="${userVote === 'ARRIVED' ? 'Tap again to undo' : (userVote === 'GHOST' ? 'Tap to switch to Arrived' : '')}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','ARRIVED')">${userVote === 'ARRIVED' ? '✓ ' : ''}Arrived (${b.crowd.ARRIVED})</button>
+                <button class="btn btn-bad ${userVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${ghostDisabled} title="${userVote === 'GHOST' ? 'Tap again to undo' : (userVote === 'ARRIVED' ? 'Tap to switch to No-show' : '')}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','GHOST')">${userVote === 'GHOST' ? '✓ ' : ''}No-show (${b.crowd.GHOST})</button>
+                ${userVote ? `<button type="button" class="btn" style="background:transparent;border:1px solid rgba(148,163,184,0.45);color:#cbd5e1;" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','UNDO')">Undo</button>` : ''}
               </div>
             </div>
           </div>
@@ -3078,43 +3166,105 @@ def api_live():
     return jsonify(get_live_snapshot(force_refresh=False))
 
 
+_VOTE_GIST_LOCK = threading.Lock()
+
+
+def _trigger_immediate_gist_sync():
+    with _VOTE_GIST_LOCK:
+        sync_to_gist(force=True)
+
+
 @app.route("/api/verify", methods=["POST"])
 def api_verify():
     data = request.get_json(force=True)
-    verdict = data.get("verdict", "").upper()
-    if verdict not in ("ARRIVED", "GHOST"):
+    verdict = str(data.get("verdict", "")).upper().strip()
+    prev_verdict = str(data.get("prev_verdict", "")).upper().strip()
+    if prev_verdict not in ("ARRIVED", "GHOST"):
+        prev_verdict = ""
+    if verdict not in ("ARRIVED", "GHOST", "UNDO"):
         return jsonify({"error": "Invalid verdict"}), 400
+    if verdict == "UNDO" and not prev_verdict:
+        return jsonify({"error": "Nothing to undo"}), 400
+    if verdict == prev_verdict:
+        verdict = "UNDO"
 
     now = datetime.now(TZ)
     trip_id = str(data.get("trip_id", ""))
     service_date = str(data.get("service_date", now.strftime("%Y-%m-%d")))
+    route = data.get("route", "")
+    stop_name = data.get("stop_name", "")
+    api_status = data.get("api_status", "")
+    prev_api_status = data.get("prev_api_status", api_status)
     key = f"{service_date}|{trip_id}"
+    ts = now.strftime("%Y-%m-%d %H:%M:%S")
+    headers = ["logged_at", "service_date", "route", "trip_id", "stop_name", "api_status", "verdict"]
 
-    CROWD_TALLY.setdefault(key, {"ARRIVED": 0, "GHOST": 0})
-    CROWD_TALLY[key][verdict] += 1
-
-    append_csv_safe(
-        CROWD_CSV,
-        ["logged_at", "service_date", "route", "trip_id", "stop_name", "api_status", "verdict"],
-        {
-            "logged_at": now.strftime("%Y-%m-%d %H:%M:%S"),
-            "service_date": service_date,
-            "route": data.get("route", ""),
-            "trip_id": trip_id,
-            "stop_name": data.get("stop_name", ""),
-            "api_status": data.get("api_status", ""),
-            "verdict": verdict,
-        },
-    )
+    rows_to_log: list[dict] = []
+    delta = 0
 
     with CACHE_LOCK:
-        if CACHE["payload"] and "buses" in CACHE["payload"]:
-            for bus in CACHE["payload"]["buses"]:
-                if bus["trip_id"] == trip_id and bus["service_date"] == service_date:
-                    bus["crowd"] = dict(CROWD_TALLY[key])
+        tally = CROWD_TALLY.setdefault(key, {"ARRIVED": 0, "GHOST": 0})
+        if verdict == "UNDO":
+            if tally[prev_verdict] > 0:
+                tally[prev_verdict] -= 1
+                delta = -1
+                rows_to_log.append({
+                    "logged_at": ts,
+                    "service_date": service_date,
+                    "route": route,
+                    "trip_id": trip_id,
+                    "stop_name": stop_name,
+                    "api_status": prev_api_status,
+                    "verdict": f"UNDO_{prev_verdict}",
+                })
+        else:
+            if prev_verdict and prev_verdict != verdict and tally[prev_verdict] > 0:
+                tally[prev_verdict] -= 1
+                delta -= 1
+                rows_to_log.append({
+                    "logged_at": ts,
+                    "service_date": service_date,
+                    "route": route,
+                    "trip_id": trip_id,
+                    "stop_name": stop_name,
+                    "api_status": prev_api_status,
+                    "verdict": f"UNDO_{prev_verdict}",
+                })
+            tally[verdict] += 1
+            delta += 1
+            rows_to_log.append({
+                "logged_at": ts,
+                "service_date": service_date,
+                "route": route,
+                "trip_id": trip_id,
+                "stop_name": stop_name,
+                "api_status": api_status,
+                "verdict": verdict,
+            })
+        tally_copy = dict(tally)
+
+    for row in rows_to_log:
+        append_csv_safe(CROWD_CSV, headers, row)
+
+    with CACHE_LOCK:
+        if CACHE["payload"]:
+            if "crowd_tallies" in CACHE["payload"]:
+                CACHE["payload"]["crowd_tallies"][key] = dict(tally_copy)
+            if "buses" in CACHE["payload"]:
+                for bus in CACHE["payload"]["buses"]:
+                    if bus["trip_id"] == trip_id and bus["service_date"] == service_date:
+                        bus["crowd"] = dict(tally_copy)
             CACHE["payload"]["analytics"] = compute_phase2_analytics()
 
-    return jsonify({"ok": True, "tally": CROWD_TALLY[key]})
+    if rows_to_log:
+        threading.Thread(target=_trigger_immediate_gist_sync, daemon=True).start()
+
+    return jsonify({
+        "ok": True,
+        "tally": tally_copy,
+        "active_verdict": "" if verdict == "UNDO" else verdict,
+        "delta": delta,
+    })
 
 
 @app.route("/api/health")
