@@ -110,6 +110,24 @@ LAST_GIST_SYNC = 0.0
 
 BOOT_TIME = datetime.now(TZ)
 CROWD_TALLY: dict[str, dict[str, int]] = {}
+CROWD_FULL_TIMES: dict[str, list[float]] = {}
+_FULL_EXPIRY_SECS = 900.0
+
+
+def _crowd_tally_snapshot(key: str, now_ts: float | None = None) -> dict:
+    if now_ts is None:
+        now_ts = time.time()
+    base = CROWD_TALLY.get(key, {"ARRIVED": 0, "GHOST": 0, "FULL": 0})
+    cutoff = now_ts - _FULL_EXPIRY_SECS
+    active_times = [t for t in list(CROWD_FULL_TIMES.get(key, ())) if t >= cutoff]
+    exp_ts = max(active_times) + _FULL_EXPIRY_SECS if active_times else 0.0
+    return {
+        "ARRIVED": int(base.get("ARRIVED", 0)),
+        "GHOST": int(base.get("GHOST", 0)),
+        "FULL": int(base.get("FULL", 0)),
+        "FULL_ACTIVE": len(active_times),
+        "FULL_EXPIRES_AT": int(exp_ts * 1000) if exp_ts else 0,
+    }
 SEEN_EVENTS: set[tuple[str, str, str]] = set()
 SEEN_TRANSFERS: set[tuple[str, str, str]] = set()
 SEEN_EVALUATED_TRIPS: set[tuple[str, str]] = set()
@@ -124,6 +142,82 @@ _LAST_GIST_FILE_HASHES: dict[str, str] = {}
 def _gist_text_hash(text: str) -> str:
     import hashlib
     return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+
+
+def _parse_csv_clean(text: str) -> tuple[list[str], list[list[str]]]:
+    import io
+    cleaned = text.lstrip("\ufeff")
+    if not cleaned.strip():
+        return [], []
+    reader = csv.reader(io.StringIO(cleaned, newline=""))
+    hdr = [h.strip() for h in next(reader, [])]
+    if not hdr:
+        return [], []
+    width = len(hdr)
+    rows = [r for r in reader if len(r) == width]
+    return hdr, rows
+
+
+def _dump_csv_text(hdr: list[str], rows: list[list[str]]) -> str:
+    import io
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(hdr)
+    writer.writerows(rows)
+    return buf.getvalue()
+
+
+def _merge_csv_texts(fname: str, local_text: str, remote_text: str) -> tuple[str, bool]:
+    r_hdr, r_rows = _parse_csv_clean(remote_text)
+    if not r_hdr:
+        return local_text, False
+    l_hdr, l_rows = _parse_csv_clean(local_text)
+    if not l_hdr:
+        return _dump_csv_text(r_hdr, r_rows), True
+    if l_hdr != r_hdr:
+        print(f"Gist merge skipped for {fname}: header mismatch.")
+        return local_text, False
+
+    if fname == "daily_summary.csv":
+        idx_ev = l_hdr.index("total_evaluated") if "total_evaluated" in l_hdr else -1
+        idx_upd = l_hdr.index("updated_at") if "updated_at" in l_hdr else -1
+        merged = {}
+        for row in l_rows + r_rows:
+            key = (row[0].strip(), row[1].strip(), row[2].strip())
+            cur = merged.get(key)
+            if cur is None:
+                merged[key] = row
+                continue
+            ev_new = int(float(row[idx_ev] or 0)) if idx_ev >= 0 else 0
+            ev_cur = int(float(cur[idx_ev] or 0)) if idx_ev >= 0 else 0
+            upd_new = row[idx_upd] if idx_upd >= 0 else ""
+            upd_cur = cur[idx_upd] if idx_upd >= 0 else ""
+            if ev_new > ev_cur or (ev_new == ev_cur and upd_new > upd_cur):
+                merged[key] = row
+        out_rows = sorted(merged.values(), key=lambda r: (r[0], r[1], r[2]))
+    elif fname == "baseline_events.csv":
+        seen = {tuple(r): r for r in l_rows + r_rows}
+        out_rows = sorted(seen.values(), key=lambda r: (r[0], r[1], r[5] if len(r) > 5 else ""))
+    elif fname == "transfer_alerts.csv":
+        seen = {tuple(r): r for r in l_rows + r_rows}
+        out_rows = sorted(seen.values(), key=lambda r: (0 if r[0].strip() else 1, r[0], r[2] if len(r) > 2 else ""))
+    elif fname == "crowd_reports.csv":
+        seen = {tuple(r): r for r in l_rows + r_rows}
+        out_rows = sorted(seen.values(), key=lambda r: r[0])
+    else:
+        seen = {tuple(r): r for r in l_rows + r_rows}
+        out_rows = list(seen.values())
+
+    merged_text = _dump_csv_text(l_hdr, out_rows)
+    changed = _gist_text_hash(merged_text) != _gist_text_hash(local_text)
+    return merged_text, changed
+
+
+def _write_text_atomic(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, path)
 
 
 def sync_from_gist():
@@ -153,40 +247,49 @@ def sync_from_gist():
             if not remote_content.strip():
                 continue
             local_path = Path("data") / fname
-            local_text = local_path.read_text(encoding="utf-8") if local_path.exists() else ""
-            local_lines = len(local_text.splitlines()) if local_text else 0
-            remote_lines = len(remote_content.splitlines())
-            if remote_lines > local_lines:
-                local_path.parent.mkdir(parents=True, exist_ok=True)
-                local_path.write_text(remote_content, encoding="utf-8")
+            with CSV_LOCK:
+                local_text = local_path.read_text(encoding="utf-8") if local_path.exists() else ""
+                merged_text, changed = _merge_csv_texts(fname, local_text, remote_content)
+                if changed:
+                    _write_text_atomic(local_path, merged_text)
+                    print(f"Merged {fname} from Gist ({len(merged_text.splitlines())} lines).")
+            if _gist_text_hash(merged_text) == _gist_text_hash(remote_content):
                 _LAST_GIST_FILE_HASHES[fname] = _gist_text_hash(remote_content)
-                print(f"Restored {fname} from Gist ({remote_lines} lines).")
-            elif remote_lines == local_lines and local_text:
-                _LAST_GIST_FILE_HASHES[fname] = _gist_text_hash(local_text)
     except Exception as exc:
         print(f"Gist restore note: {exc}")
 
 
-def sync_to_gist(force: bool = False):
+def sync_to_gist(force: bool = False, only_files: list[str] | None = None):
     global LAST_GIST_SYNC
     if not (GIST_ID and GITHUB_TOKEN):
         return
     now_ts = time.time()
-    if not force and (now_ts - LAST_GIST_SYNC < 1800):
+    is_partial = only_files is not None
+    if not force and not is_partial and (now_ts - LAST_GIST_SYNC < 3600):
         return
+    target_files = tuple(only_files) if is_partial else ("baseline_events.csv", "transfer_alerts.csv", "crowd_reports.csv", "daily_summary.csv")
     try:
         payload_files = {}
         pending_hashes = {}
-        for fname in ("baseline_events.csv", "transfer_alerts.csv", "crowd_reports.csv", "daily_summary.csv"):
+        for fname in target_files:
             fpath = Path("data") / fname
-            if fpath.exists() and fpath.stat().st_size > 0:
+            if not fpath.exists() or fpath.stat().st_size == 0:
+                continue
+            with CSV_LOCK:
                 content = fpath.read_text(encoding="utf-8")
-                digest = _gist_text_hash(content)
-                if _LAST_GIST_FILE_HASHES.get(fname) != digest:
-                    payload_files[fname] = {"content": content}
-                    pending_hashes[fname] = digest
+            if len(content.encode("utf-8")) > 8 * 1024 * 1024:
+                print(f"Gist upload skipped for {fname}: exceeds 8 MB guard.")
+                continue
+            hdr, _ = _parse_csv_clean(content)
+            if not hdr:
+                continue
+            digest = _gist_text_hash(content)
+            if _LAST_GIST_FILE_HASHES.get(fname) != digest:
+                payload_files[fname] = {"content": content}
+                pending_hashes[fname] = digest
         if not payload_files:
-            LAST_GIST_SYNC = now_ts
+            if not is_partial:
+                LAST_GIST_SYNC = now_ts
             return
         headers = {
             "Authorization": f"Bearer {GITHUB_TOKEN}",
@@ -198,13 +301,15 @@ def sync_to_gist(force: bool = False):
             json={"files": payload_files},
             timeout=12,
         )
-        LAST_GIST_SYNC = now_ts
+        if not is_partial:
+            LAST_GIST_SYNC = now_ts
         if resp.ok:
             _LAST_GIST_FILE_HASHES.update(pending_hashes)
         else:
-            print(f"Gist backup HTTP {resp.status_code}; backing off 30 min.")
+            print(f"Gist backup HTTP {resp.status_code}; backing off 60 min.")
     except Exception as exc:
-        LAST_GIST_SYNC = now_ts
+        if not is_partial:
+            LAST_GIST_SYNC = now_ts
         print(f"Gist backup note: {exc}")
 
 
@@ -213,14 +318,35 @@ def load_initial_state():
         with CROWD_CSV.open("r", encoding="utf-8", newline="") as f:
             for row in csv.DictReader(f):
                 key = f"{row.get('service_date', '')}|{row.get('trip_id', '')}"
-                CROWD_TALLY.setdefault(key, {"ARRIVED": 0, "GHOST": 0})
+                CROWD_TALLY.setdefault(key, {"ARRIVED": 0, "GHOST": 0, "FULL": 0})
                 verdict = row.get("verdict", "")
                 if verdict in CROWD_TALLY[key]:
                     CROWD_TALLY[key][verdict] += 1
+                    if verdict == "FULL":
+                        raw_ts = (row.get("logged_at") or "").strip()
+                        if raw_ts:
+                            try:
+                                dt_ts = datetime.strptime(raw_ts[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
+                                CROWD_FULL_TIMES.setdefault(key, []).append(dt_ts.timestamp())
+                            except Exception:
+                                pass
                 elif verdict == "UNDO_ARRIVED":
                     CROWD_TALLY[key]["ARRIVED"] = max(0, CROWD_TALLY[key]["ARRIVED"] - 1)
                 elif verdict == "UNDO_GHOST":
                     CROWD_TALLY[key]["GHOST"] = max(0, CROWD_TALLY[key]["GHOST"] - 1)
+                elif verdict == "UNDO_FULL":
+                    CROWD_TALLY[key]["FULL"] = max(0, CROWD_TALLY[key]["FULL"] - 1)
+                    if CROWD_FULL_TIMES.get(key):
+                        CROWD_FULL_TIMES[key].pop()
+                        if not CROWD_FULL_TIMES[key]:
+                            CROWD_FULL_TIMES.pop(key, None)
+        _cutoff_boot = time.time() - _FULL_EXPIRY_SECS
+        for _fk in list(CROWD_FULL_TIMES.keys()):
+            _kept = [t for t in CROWD_FULL_TIMES[_fk] if t >= _cutoff_boot]
+            if _kept:
+                CROWD_FULL_TIMES[_fk] = _kept
+            else:
+                CROWD_FULL_TIMES.pop(_fk, None)
 
     if EVENTS_CSV.exists():
         with EVENTS_CSV.open("r", encoding="utf-8", newline="") as f:
@@ -272,7 +398,7 @@ def append_csv_safe(path: Path, default_fieldnames: list[str], row: dict):
         path.parent.mkdir(parents=True, exist_ok=True)
         file_exists = path.exists() and path.stat().st_size > 0
         if file_exists:
-            with path.open("r", encoding="utf-8", newline="") as f:
+            with path.open("r", encoding="utf-8-sig", newline="") as f:
                 existing_headers = next(csv.reader(f), None)
             fieldnames = existing_headers if existing_headers else default_fieldnames
         else:
@@ -345,6 +471,7 @@ def compute_phase2_analytics() -> dict:
         "crowd_confirmed_ghosts": 0,
         "crowd_gps_faults": 0,
         "crowd_verified_arrived": 0,
+        "crowd_full_pass_ups": 0,
         "total_evaluated": 0,
         "clean_trips": 0,
         "ghost_rate_pct": 0.0,
@@ -405,61 +532,87 @@ def compute_phase2_analytics() -> dict:
                 elif verdict == "UNDO_GHOST":
                     totals["crowd_total"] = max(0, totals["crowd_total"] - 1)
                     totals["crowd_confirmed_ghosts"] = max(0, totals["crowd_confirmed_ghosts"] - 1)
+                elif verdict == "FULL":
+                    totals["crowd_total"] += 1
+                    totals["crowd_full_pass_ups"] += 1
                 elif verdict == "UNDO_ARRIVED":
                     totals["crowd_total"] = max(0, totals["crowd_total"] - 1)
                     if is_gps_fault:
                         totals["crowd_gps_faults"] = max(0, totals["crowd_gps_faults"] - 1)
                     else:
                         totals["crowd_verified_arrived"] = max(0, totals["crowd_verified_arrived"] - 1)
+                elif verdict == "UNDO_FULL":
+                    totals["crowd_total"] = max(0, totals["crowd_total"] - 1)
+                    totals["crowd_full_pass_ups"] = max(0, totals["crowd_full_pass_ups"] - 1)
+
+    # Preserve raw alert-row totals separately as diagnostics
+    totals["raw_ghost_events"] = (
+        totals["silent_ghosts"] + totals["official_canceled"] + totals["stalled_ghosts"]
+    )
+    totals["raw_heavy_delay_events"] = totals["heavy_delays"]
 
     route_eval_map = defaultdict(int)
+    route_ghost_map = defaultdict(int)
+    route_delay_map = defaultdict(int)
     route_clean_map = defaultdict(int)
-    for (_, rt, _), st in SUMMARY_STATE.items():
-        ev = max(
-            int(st.get("total_evaluated", 0)),
-            int(st.get("ghost_or_cancel", 0)) + int(st.get("heavy_delays", 0)),
-        )
+    op_eval_map = defaultdict(int)
+    op_ghost_map = defaultdict(int)
+    op_delay_map = defaultdict(int)
+    summary_ghost_total = 0
+    summary_delay_total = 0
+
+    for (_, rt, op), st in SUMMARY_STATE.items():
         gh = int(st.get("ghost_or_cancel", 0))
         dl = int(st.get("heavy_delays", 0))
+        ev = max(int(st.get("total_evaluated", 0)), gh + dl)
         cl = max(0, ev - gh - dl)
         totals["total_evaluated"] += ev
         totals["clean_trips"] += cl
+        summary_ghost_total += gh
+        summary_delay_total += dl
         route_eval_map[rt] += ev
+        route_ghost_map[rt] += gh
+        route_delay_map[rt] += dl
         route_clean_map[rt] += cl
-
-    total_gh = totals["silent_ghosts"] + totals["official_canceled"] + totals["stalled_ghosts"]
-    if totals["total_evaluated"] > 0 or total_gh > 0:
-        totals["total_evaluated"] = max(totals["total_evaluated"], totals["clean_trips"] + total_gh)
-        totals["clean_trips"] = max(0, totals["total_evaluated"] - total_gh)
-        totals["ghost_rate_pct"] = round((total_gh / totals["total_evaluated"]) * 100, 1)
-        totals["otp_pct"] = round((totals["clean_trips"] / totals["total_evaluated"]) * 100, 1)
+        op_eval_map[op] += ev
+        op_ghost_map[op] += gh
+        op_delay_map[op] += dl
 
     ranked_routes = []
-    for rt, st in route_stats.items():
-        r_gh = st["ghosts"] + st["canceled"]
-        r_dl = st["delays"]
-        r_ev = max(route_eval_map[rt], st["total"], r_gh + r_dl)
-        r_cl = max(0, r_ev - r_gh - r_dl)
+    for rt, r_ev in route_eval_map.items():
+        if r_ev <= 0:
+            continue
+        r_gh = route_ghost_map[rt]
+        r_dl = route_delay_map[rt]
+        r_cl = route_clean_map[rt]
         ranked_routes.append({
             "route": rt,
             "ghosts": r_gh,
             "delays": r_dl,
-            "total": st["total"],
+            "total": r_ev,
             "evaluated": r_ev,
-            "ghost_rate_pct": round((r_gh / r_ev) * 100, 1) if r_ev > 0 else 0.0,
-            "otp_pct": round((r_cl / r_ev) * 100, 1) if r_ev > 0 else 0.0,
+            "ghost_rate_pct": round((r_gh / r_ev) * 100, 1),
+            "otp_pct": round((r_cl / r_ev) * 100, 1),
         })
-    ranked_routes.sort(key=lambda x: x["total"], reverse=True)
+    ranked_routes.sort(key=lambda x: x["evaluated"], reverse=True)
+
+    totals["ghost_or_cancel"] = summary_ghost_total
+    totals["heavy_delays"] = summary_delay_total
+    combined_ev = totals["total_evaluated"]
+    if combined_ev > 0:
+        totals["ghost_rate_pct"] = round((summary_ghost_total / combined_ev) * 100, 1)
+        totals["otp_pct"] = round((totals["clean_trips"] / combined_ev) * 100, 1)
 
     ranked_operators = sorted(
         [
             {
                 "operator": op,
-                "ghosts": st["ghosts"] + st["canceled"],
-                "delays": st["delays"],
-                "total": st["total"],
+                "ghosts": op_ghost_map[op],
+                "delays": op_delay_map[op],
+                "total": op_ev,
             }
-            for op, st in operator_stats.items()
+            for op, op_ev in op_eval_map.items()
+            if op_ev > 0
         ],
         key=lambda x: x["total"],
         reverse=True,
@@ -789,7 +942,9 @@ def get_live_snapshot(force_refresh: bool = False) -> dict:
         stale_gps_fallback = set()
         live_gps_routes = set()
         live_gps_coords: dict[str, tuple[float, float]] = {}
+        live_gps_bearings = {}
         live_gps_coords_fallback: dict[tuple[str, str], tuple[float, float]] = {}
+        live_gps_bearings_fallback = {}
         feed_ts = int(vp_feed.header.timestamp) if vp_feed.header.HasField("timestamp") else int(now_ts)
 
         for entity in vp_feed.entity:
@@ -811,20 +966,32 @@ def get_live_snapshot(force_refresh: bool = False) -> dict:
                 continue
 
             coords = None
+            bearing = None
             if veh.HasField("position"):
                 lat = float(veh.position.latitude)
                 lon = float(veh.position.longitude)
                 if lat != 0.0 or lon != 0.0:
                     coords = (lat, lon)
+                try:
+                    if veh.position.HasField("bearing"):
+                        b_val = float(veh.position.bearing)
+                        if 0.0 <= b_val <= 360.0:
+                            bearing = round(b_val, 1)
+                except (ValueError, AttributeError):
+                    pass
             if t.trip_id:
                 live_gps_trips.add(t.trip_id)
                 if coords:
                     live_gps_coords[t.trip_id] = coords
+                if bearing is not None:
+                    live_gps_bearings[t.trip_id] = bearing
             if t.route_id and t.start_time:
                 fb = (t.route_id, t.start_time)
                 live_gps_fallback.add(fb)
                 if coords:
                     live_gps_coords_fallback[fb] = coords
+                if bearing is not None:
+                    live_gps_bearings_fallback[fb] = bearing
 
         trip_updates = {}
         trip_updates_fallback = {}
@@ -1048,9 +1215,13 @@ def get_live_snapshot(force_refresh: bool = False) -> dict:
                         if trip_pair not in SEEN_GHOST_TRIPS:
                             SEEN_GHOST_TRIPS.add(trip_pair)
                             bucket["ghost_or_cancel"] += 1
+                            if trip_pair in SEEN_DELAY_TRIPS:
+                                SEEN_DELAY_TRIPS.discard(trip_pair)
+                                if bucket.get("heavy_delays", 0) > 0:
+                                    bucket["heavy_delays"] -= 1
                             summary_dirty = True
                     elif alert_type in ("HEAVY_DELAY", "KINEMATIC_DELAY_HIDDEN"):
-                        if trip_pair not in SEEN_DELAY_TRIPS:
+                        if trip_pair not in SEEN_DELAY_TRIPS and trip_pair not in SEEN_GHOST_TRIPS:
                             SEEN_DELAY_TRIPS.add(trip_pair)
                             bucket["heavy_delays"] += 1
                             summary_dirty = True
@@ -1183,7 +1354,7 @@ def get_live_snapshot(force_refresh: bool = False) -> dict:
             )
 
             s_date_str = s_date.strftime("%Y-%m-%d")
-            tally = CROWD_TALLY.get(f"{s_date_str}|{tid}", {"ARRIVED": 0, "GHOST": 0})
+            tally = _crowd_tally_snapshot(f"{s_date_str}|{tid}")
             rt = item["route_short_name"]
             r_hist = route_map.get(rt, {"ghosts": 0, "canceled": 0, "delays": 0})
 
@@ -1210,6 +1381,8 @@ def get_live_snapshot(force_refresh: bool = False) -> dict:
                 "gps_eta_mins": gps_eta_mins,
                 "bus_lat": round((live_gps_coords.get(tid) or live_gps_coords_fallback.get(fb_key))[0], 6) if (live_gps_coords.get(tid) or live_gps_coords_fallback.get(fb_key)) else None,
                 "bus_lon": round((live_gps_coords.get(tid) or live_gps_coords_fallback.get(fb_key))[1], 6) if (live_gps_coords.get(tid) or live_gps_coords_fallback.get(fb_key)) else None,
+                "bus_bearing": _resolve_bus_bearing(tid, live_gps_coords.get(tid) or live_gps_coords_fallback.get(fb_key), live_gps_bearings[tid] if tid in live_gps_bearings else live_gps_bearings_fallback.get(fb_key)),
+                "bus_shape_dist_km": _compute_shape_dist_km(tid, live_gps_coords.get(tid) or live_gps_coords_fallback.get(fb_key)),
                 "mins_since_origin": max(0, int(round(mins_since_origin))),
                 "trip_started": mins_since_origin >= 0,
                 "status": status,
@@ -1248,7 +1421,7 @@ def get_live_snapshot(force_refresh: bool = False) -> dict:
             "service_date": now.strftime("%Y-%m-%d"),
             "warning": None,
             "trains": serializable_trains,
-            "crowd_tallies": {k: dict(v) for k, v in CROWD_TALLY.items()},
+            "crowd_tallies": {k: _crowd_tally_snapshot(k) for k in CROWD_TALLY},
             "buses": [{**b, "diagnostic": build_bus_diagnostic(b)} for b in upcoming_buses[:40]],
             "stops": LOOKUP.get("stops", {}),
             "analytics": analytics,
@@ -1957,6 +2130,701 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       font-size: 0.84rem;
       padding: 6px 11px;
     }
+    /* === Accessible GUI Part 1 === */
+    button:focus-visible,
+    a:focus-visible,
+    input:focus-visible,
+    summary:focus-visible {
+      outline: 3px solid var(--blue);
+      outline-offset: 2px;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+    .pill,
+    .refresh-btn,
+    .walk-opt {
+      min-height: 40px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .btn {
+      min-height: 40px;
+    }
+    .bus-search-input {
+      min-height: 44px;
+      font-size: 16px;
+    }
+    .route-chip-bar {
+      display: flex;
+      gap: 8px;
+      margin: 2px 0 10px;
+      overflow-x: auto;
+      padding: 2px 0 4px;
+      scrollbar-width: none;
+      -ms-overflow-style: none;
+    }
+    .route-chip-bar::-webkit-scrollbar { display: none; }
+    .route-chip {
+      min-height: 44px;
+      padding: 0 14px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-size: 0.88rem;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .route-chip:hover { border-color: var(--blue); }
+    .route-chip.active {
+      background: var(--blue);
+      color: #0f172a;
+      border-color: var(--blue);
+    }
+    .route-chip.is-empty { opacity: 0.72; }
+    .route-chip.active.is-empty { opacity: 1; }
+    .route-chip-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      border: 1px solid rgba(15, 23, 42, 0.35);
+    }
+    .route-chip-count {
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.4);
+      color: #f8fafc;
+    }
+    .route-chip.active .route-chip-count {
+      background: rgba(15, 23, 42, 0.18);
+      color: #0f172a;
+    }
+    .filter-summary {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin: 6px 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .filter-reset-btn {
+      min-height: 36px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      background: rgba(56, 189, 248, 0.12);
+      color: #7dd3fc;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .empty-state-box {
+      background: var(--card);
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      padding: 18px 16px;
+      text-align: center;
+      color: var(--text);
+      margin: 8px 0 14px;
+    }
+    .empty-state-title {
+      font-size: 0.95rem;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+    .empty-state-sub {
+      font-size: 0.84rem;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+    .empty-state-actions {
+      display: flex;
+      gap: 8px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    .empty-state-btn {
+      min-height: 44px;
+      padding: 0 16px;
+      border-radius: 10px;
+      border: 1px solid var(--blue);
+      background: var(--blue);
+      color: #0f172a;
+      font-size: 0.86rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .empty-state-btn.secondary {
+      background: transparent;
+      color: var(--text);
+      border-color: var(--border);
+    }
+    /* === Accessible GUI Part 2a: Responsive Desktop === */
+    @media (min-width: 960px) {
+      body {
+        max-width: 1120px;
+        padding: 20px 24px 36px;
+      }
+      .train-strip {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 12px;
+      }
+      #commuteMap {
+        height: 400px;
+      }
+      #busesBox {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        align-items: start;
+      }
+      #busesBox > :not(.bus-card) {
+        grid-column: 1 / -1;
+      }
+      #busesBox .bus-card {
+        margin-bottom: 0;
+      }
+    }
+
+    /* === Accessible GUI Part 2b: Theme Tokens & Light Mode === */
+    :root { color-scheme: dark; }
+    .btn-undo {
+      background: transparent;
+      border: 1px solid rgba(148, 163, 184, 0.45);
+      color: #cbd5e1;
+    }
+    .tally-ok { color: #86efac; }
+    .tally-bad { color: #fca5a5; }
+    .tally-muted { color: #cbd5e1; }
+    .train-tally-label.tally-muted { color: #94a3b8; }
+    .impact-verif-count { color: #86efac; font-weight: 700; }
+    .map-strip-diag { color: #94a3b8; margin-top: 2px; }
+    .map-preview-cta { color: #38bdf8; font-weight: 700; white-space: nowrap; }
+    .walk-label { font-size: 0.72rem; color: #94a3b8; padding: 0 4px; }
+
+    html.light-mode {
+      color-scheme: light;
+      --bg: #f1f5f9;
+      --card: #ffffff;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --green: #15803d;
+      --amber: #b45309;
+      --red: #b91c1c;
+      --blue: #0369a1;
+    }
+    html.light-mode * { scrollbar-color: #94a3b8 #e2e8f0; }
+    html.light-mode *::-webkit-scrollbar-track { background: #e2e8f0; }
+    html.light-mode *::-webkit-scrollbar-thumb { background: #94a3b8; }
+
+    html.light-mode .brand-title,
+    html.light-mode .hero-msg { color: #0f172a; }
+    html.light-mode .section-title { color: #334155; }
+    html.light-mode .brand-badge {
+      background: #e0f2fe;
+      border-color: #7dd3fc;
+      color: #0369a1;
+    }
+    html.light-mode .refresh-btn,
+    html.light-mode .map-btn {
+      background: #f8fafc;
+      border-color: #cbd5e1;
+      color: #0f172a;
+    }
+    html.light-mode .refresh-btn:hover,
+    html.light-mode .map-btn:hover {
+      background: #e2e8f0;
+      color: #0f172a;
+    }
+    html.light-mode .refresh-btn.active-a11y,
+    html.light-mode .walk-opt.active,
+    html.light-mode .pill.active,
+    html.light-mode .route-chip.active,
+    html.light-mode .empty-state-btn {
+      background: var(--blue);
+      border-color: var(--blue);
+      color: #ffffff;
+    }
+    html.light-mode .walk-toggle {
+      background: #e2e8f0;
+      border-color: #cbd5e1;
+    }
+    html.light-mode .walk-opt,
+    html.light-mode .walk-label,
+    html.light-mode .op-key-row,
+    html.light-mode .map-strip-diag,
+    html.light-mode .card-details summary { color: #475569; }
+    html.light-mode .card-details summary:hover { color: #0f172a; }
+
+    html.light-mode .impact-strip,
+    html.light-mode .rel-chip,
+    html.light-mode .bus-card,
+    html.light-mode .train-card,
+    html.light-mode .map-card {
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+    }
+    html.light-mode .impact-strip,
+    html.light-mode .tfi-compare,
+    html.light-mode .crowd-proof,
+    html.light-mode .diag-note,
+    html.light-mode .card-details-body,
+    html.light-mode .how-body { color: #334155; }
+    html.light-mode .card-details-body,
+    html.light-mode .how-body,
+    html.light-mode .map-preview-bar,
+    html.light-mode .map-status-strip,
+    html.light-mode .diag-box {
+      background: #f8fafc;
+      color: #1e293b;
+      border-color: #cbd5e1;
+    }
+    html.light-mode .diag-box { border-left-color: var(--blue); }
+    html.light-mode .diag-note.note-warn { border-left-color: #b45309; color: #92400e; }
+    html.light-mode .diag-note.note-bad { border-left-color: #b91c1c; color: #991b1b; }
+    html.light-mode .role-note { color: #b45309; }
+    html.light-mode .map-inline-link,
+    html.light-mode .map-preview-cta { color: #0369a1; }
+
+    html.light-mode .hero-banner.hero-safe {
+      background: #ffffff;
+      border-color: #86efac;
+    }
+    html.light-mode .hero-banner.hero-warn {
+      background: #ffffff;
+      border-color: #fcd34d;
+    }
+    html.light-mode .hero-banner.hero-risk {
+      background: #ffffff;
+      border-color: #fca5a5;
+    }
+    html.light-mode .hero-safe .hero-pill { background: #bbf7d0; color: #166534; }
+    html.light-mode .hero-warn .hero-pill { background: #fde68a; color: #92400e; }
+    html.light-mode .hero-risk .hero-pill { background: #fecaca; color: #991b1b; }
+    html.light-mode .hero-verify-row { border-top-color: rgba(15, 23, 42, 0.14) !important; }
+
+    html.light-mode .train-card.train-primary {
+      background: #f0f9ff;
+      border-color: #0284c7;
+    }
+    html.light-mode .bar-track { background: #e2e8f0; }
+
+    html.light-mode #commuteMap { background: #e2e8f0; }
+    html.light-mode .bus-pin {
+      border-color: #ffffff;
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.35);
+    }
+    html.light-mode .stop-pin {
+      background: #ffffff;
+      color: #0369a1;
+      border-color: #0369a1;
+    }
+    html.light-mode .leaflet-popup-content-wrapper {
+      background: #ffffff !important;
+      color: #0f172a !important;
+      border: 1px solid #cbd5e1 !important;
+    }
+    html.light-mode .leaflet-popup-tip { background: #ffffff !important; }
+    html.light-mode .leaflet-container a.leaflet-popup-close-button { color: #475569 !important; }
+    html.light-mode .leaflet-popup-content span[style*="93c5fd"] { color: #0369a1 !important; }
+
+    html.light-mode .bus-search-input {
+      background: #ffffff;
+      color: #0f172a;
+      border-color: #cbd5e1;
+    }
+    html.light-mode .bus-search-input::placeholder { color: #64748b; }
+    html.light-mode .bus-search-icon { color: #64748b; }
+    html.light-mode .bus-search-clear { color: #334155; }
+
+    html.light-mode .route-chip.is-empty { opacity: 0.78; }
+    html.light-mode .route-chip-count {
+      background: rgba(15, 23, 42, 0.12);
+      color: #0f172a;
+    }
+    html.light-mode .route-chip.active .route-chip-count {
+      background: rgba(255, 255, 255, 0.24);
+      color: #ffffff;
+    }
+    html.light-mode .filter-reset-btn {
+      background: #e0f2fe;
+      border-color: #0284c7;
+      color: #075985;
+    }
+    html.light-mode .empty-state-btn.secondary {
+      background: #ffffff;
+      color: #0f172a;
+      border-color: #94a3b8;
+    }
+
+    html.light-mode .tag-live,
+    html.light-mode .tag-risk-low { background: #dcfce7; color: #166534; }
+    html.light-mode .tag-sched { background: #e2e8f0; color: #334155; }
+    html.light-mode .tag-delay,
+    html.light-mode .tag-risk-med { background: #fef3c7; color: #92400e; }
+    html.light-mode .tag-ghost,
+    html.light-mode .tag-risk-high { background: #fee2e2; color: #991b1b; }
+    html.light-mode .tag-hist { background: #e0f2fe; color: #075985; }
+    html.light-mode .rel-good,
+    html.light-mode .tally-ok,
+    html.light-mode .impact-verif-count { color: #166534; }
+    html.light-mode .rel-mid { color: #92400e; }
+    html.light-mode .rel-bad,
+    html.light-mode .tally-bad { color: #991b1b; }
+    html.light-mode .tally-muted,
+    html.light-mode .train-tally-label.tally-muted { color: #475569; }
+
+    html.light-mode .btn {
+      background: #f8fafc;
+      color: #0f172a;
+      border-color: #cbd5e1;
+    }
+    html.light-mode .verify-pills .btn-ok {
+      background: #f0fdf4;
+      border-color: #86efac;
+      color: #166534;
+    }
+    html.light-mode .verify-pills .btn-bad {
+      background: #fef2f2;
+      border-color: #fca5a5;
+      color: #991b1b;
+    }
+    html.light-mode .verify-pills .btn-ok:not(:disabled):hover {
+      background: #dcfce7;
+      border-color: #16a34a;
+      color: #14532d;
+    }
+    html.light-mode .verify-pills .btn-bad:not(:disabled):hover {
+      background: #fee2e2;
+      border-color: #dc2626;
+      color: #7f1d1d;
+    }
+    html.light-mode .verify-pills .btn-voted.btn-ok {
+      background: #15803d !important;
+      border-color: #15803d !important;
+      color: #ffffff !important;
+    }
+    html.light-mode .verify-pills .btn-voted.btn-bad {
+      background: #b91c1c !important;
+      border-color: #b91c1c !important;
+      color: #ffffff !important;
+    }
+    html.light-mode .btn-undo {
+      background: #f8fafc;
+      border-color: #94a3b8;
+      color: #334155;
+    }
+    html.light-mode #warnBanner {
+      background: #fef3c7 !important;
+      border-color: #f59e0b !important;
+      color: #92400e !important;
+    }
+    html.light-mode .toast {
+      background: #0f172a;
+      color: #f8fafc;
+    }
+
+    /* === Accessible GUI Part 2b Fix: Light Mode Contrast === */
+    html.light-mode .impact-strip {
+      background: #ffffff;
+      border-color: #cbd5e1;
+      color: #334155;
+    }
+    html.light-mode .how-details summary {
+      color: #0369a1;
+    }
+    html.light-mode .train-tag {
+      color: #0369a1;
+    }
+    html.light-mode .tfi-compare {
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+      color: #1e293b;
+    }
+    html.light-mode .backup-box {
+      background: #e0f2fe;
+      border-color: #38bdf8;
+      color: #075985;
+    }
+    html.light-mode .transfer-box {
+      background: #fef2f2 !important;
+      border-color: #f87171 !important;
+      color: #991b1b !important;
+    }
+    html.light-mode .transfer-box[style*="34,197,94"],
+    html.light-mode .transfer-box[style*="34, 197, 94"] {
+      background: #f0fdf4 !important;
+      border-color: #4ade80 !important;
+      color: #166534 !important;
+    }
+    html.light-mode .verify-pills .btn-ok:not(.btn-voted) {
+      background: #dcfce7 !important;
+      border-color: #16a34a !important;
+      color: #14532d !important;
+    }
+    html.light-mode .verify-pills .btn-bad:not(.btn-voted) {
+      background: #fee2e2 !important;
+      border-color: #dc2626 !important;
+      color: #7f1d1d !important;
+    }
+    html.light-mode .verify-pills .btn-ok:not(.btn-voted):not(:disabled):hover {
+      background: #bbf7d0 !important;
+      border-color: #15803d !important;
+      color: #052e16 !important;
+    }
+    html.light-mode .verify-pills .btn-bad:not(.btn-voted):not(:disabled):hover {
+      background: #fecaca !important;
+      border-color: #b91c1c !important;
+      color: #450a0a !important;
+    }
+    html.light-mode .verify-pills .btn-undo {
+      background: #f8fafc !important;
+      border-color: #64748b !important;
+      color: #1e293b !important;
+    }
+    html.light-mode .bus-card.card-highlight {
+      border-color: #0284c7 !important;
+    }
+    html.light-mode .warn-banner {
+      background: #fef3c7;
+      border-color: #f59e0b;
+      color: #92400e;
+    }
+
+    /* === Accessible GUI Part 2b Fix: Reliability Bars in Light Mode === */
+    html.light-mode .bar-ghost { background: #ef4444; }
+    html.light-mode .bar-delay { background: #f59e0b; }
+    html.light-mode .kpi-card,
+    html.light-mode .chart-card {
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+    }
+    html.light-mode .pill:not(.active):hover {
+      border-color: #0284c7;
+      background: #f8fafc;
+    }
+
+    /* === Accessible GUI Part 2b Polish: Train Station Pin & Brighter Light Text === */
+    html.light-mode .stop-pin[style*="0f172a"],
+    html.light-mode .stop-pin[style*="15, 23, 42"] {
+      background: #ffffff !important;
+      color: #0369a1 !important;
+      border-color: #0369a1 !important;
+    }
+    html.light-mode .rel-good,
+    html.light-mode .tally-ok,
+    html.light-mode .impact-verif-count { color: #15803d; }
+    html.light-mode .rel-mid { color: #b45309; }
+    html.light-mode .rel-bad,
+    html.light-mode .tally-bad { color: #dc2626; }
+    html.light-mode .tag-live,
+    html.light-mode .tag-risk-low { color: #15803d; }
+    html.light-mode .tag-delay,
+    html.light-mode .tag-risk-med { color: #b45309; }
+    html.light-mode .tag-ghost,
+    html.light-mode .tag-risk-high { color: #b91c1c; }
+    html.light-mode .tag-hist { color: #0369a1; }
+    html.light-mode .hero-safe .hero-pill { background: #dcfce7; color: #15803d; }
+    html.light-mode .hero-warn .hero-pill { background: #fef3c7; color: #b45309; }
+    html.light-mode .hero-risk .hero-pill { background: #fee2e2; color: #b91c1c; }
+    html.light-mode .transfer-box { color: #b91c1c !important; }
+    html.light-mode .transfer-box[style*="34,197,94"],
+    html.light-mode .transfer-box[style*="34, 197, 94"] { color: #15803d !important; }
+    html.light-mode .backup-box { color: #0369a1; }
+    html.light-mode .diag-note.note-warn { color: #b45309; }
+    html.light-mode .diag-note.note-bad { color: #b91c1c; }
+    html.light-mode .verify-pills .btn-ok:not(.btn-voted) { color: #15803d !important; }
+    html.light-mode .verify-pills .btn-bad:not(.btn-voted) { color: #b91c1c !important; }
+
+    /* === Accessible GUI Part 2c: Icon + Text Status Badges === */
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      line-height: 1.2;
+      border: 1px solid transparent;
+    }
+    .tag-live { border-color: rgba(34, 197, 94, 0.35); }
+    .tag-delay { border-color: rgba(245, 158, 11, 0.40); }
+    .tag-ghost { border-color: rgba(239, 68, 68, 0.42); }
+    .tag-sched { border-color: rgba(148, 163, 184, 0.30); }
+    .tag-ico {
+      width: 1.05em;
+      height: 1.05em;
+      flex-shrink: 0;
+      display: block;
+    }
+    html.light-mode .tag-live { border-color: rgba(21, 128, 61, 0.30); }
+    html.light-mode .tag-delay { border-color: rgba(180, 83, 9, 0.32); }
+    html.light-mode .tag-ghost { border-color: rgba(185, 28, 28, 0.32); }
+    html.light-mode .tag-sched { border-color: rgba(71, 85, 105, 0.25); }
+
+    /* === Accessible GUI Part 2d-2: BusTracker-Style Route Line & Stop ETAs === */
+    path.route-line-casing { stroke: #0f172a; }
+    path.route-line-main { stroke: #38bdf8; }
+    html.light-mode path.route-line-casing { stroke: #ffffff; }
+    html.light-mode path.route-line-main { stroke: #2563eb; }
+
+    .leaflet-tooltip.route-stop-tip {
+      background: rgba(15, 23, 42, 0.92);
+      color: #f8fafc;
+      border: 1px solid rgba(148, 163, 184, 0.40);
+      border-radius: 5px;
+      padding: 1px 5px;
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 1.25;
+      white-space: nowrap;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+      pointer-events: none;
+    }
+    .leaflet-tooltip.route-stop-tip::before { display: none; }
+    .leaflet-tooltip.route-stop-tip.is-passed {
+      color: #94a3b8;
+      opacity: 0.78;
+    }
+    .leaflet-tooltip.route-stop-tip.is-target {
+      background: #0284c7;
+      color: #ffffff;
+      border-color: #38bdf8;
+      font-size: 10.5px;
+      padding: 2px 6px;
+    }
+    .leaflet-tooltip.route-stop-tip.tip-hidden { display: none !important; }
+
+    html.light-mode .leaflet-tooltip.route-stop-tip {
+      background: rgba(255, 255, 255, 0.95);
+      color: #0f172a;
+      border-color: rgba(15, 23, 42, 0.22);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18);
+    }
+    html.light-mode .leaflet-tooltip.route-stop-tip.is-passed {
+      color: #64748b;
+      opacity: 0.85;
+    }
+    html.light-mode .leaflet-tooltip.route-stop-tip.is-target {
+      background: #0369a1;
+      color: #ffffff;
+      border-color: #0284c7;
+    }
+
+    .map-strip-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .map-strip-main { flex: 1; min-width: 190px; }
+    .map-strip-clear {
+      background: transparent;
+      border: 1px solid rgba(148, 163, 184, 0.45);
+      color: #e2e8f0;
+      border-radius: 7px;
+      padding: 4px 10px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      min-height: 32px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .map-strip-clear:hover { border-color: #38bdf8; color: #ffffff; }
+    html.light-mode .map-strip-clear {
+      background: #ffffff;
+      border-color: #94a3b8;
+      color: #0f172a;
+    }
+    html.light-mode .map-strip-clear:hover {
+      border-color: #0369a1;
+      background: #e0f2fe;
+      color: #0369a1;
+    }
+    .map-strip-note {
+      color: #7dd3fc;
+      font-size: 0.72rem;
+      font-weight: 600;
+      margin-top: 2px;
+    }
+    html.light-mode .map-strip-note { color: #0369a1; }
+
+    /* === Accessible GUI Part 2e: Direction Arrows & Dot Legend === */
+    .bus-pin-wrap {
+      position: relative;
+      width: 44px;
+      height: 22px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: visible;
+    }
+    .bus-dir-arrow {
+      position: absolute;
+      width: 15px;
+      height: 15px;
+      pointer-events: none;
+      filter: drop-shadow(0 0 1.5px rgba(255, 255, 255, 0.95)) drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45));
+    }
+    .bus-dir-arrow path {
+      stroke: #0f172a;
+      stroke-width: 1.6;
+      stroke-linejoin: round;
+    }
+    html.light-mode .bus-dir-arrow {
+      filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.35));
+    }
+    html.light-mode .bus-dir-arrow path {
+      stroke: #ffffff;
+      stroke-width: 1.8;
+    }
+    .bus-pin.is-offroute {
+      border: 2px dashed #000000 !important;
+      opacity: 0.94;
+    }
+    html.light-mode .bus-pin.is-offroute {
+      border-color: #ffffff !important;
+    }
+    .leaflet-popup.auto-fade-out,
+    .leaflet-fade-anim .leaflet-map-pane .leaflet-popup.auto-fade-out {
+      opacity: 0 !important;
+      transition: opacity 0.45s ease !important;
+      pointer-events: none;
+    }
+    .popup-offroute {
+      font-size: 0.74rem;
+      font-weight: 600;
+      color: #fbbf24;
+      margin-top: 2px;
+    }
+    html.light-mode .popup-offroute {
+      color: #b45309;
+    }
+    .legend-sep {
+      color: var(--muted);
+      opacity: 0.45;
+      padding: 0 2px;
+      font-size: 0.72rem;
+    }
+    .legend-dot-target {
+      background: #0284c7;
+      border: 1.5px solid #ffffff;
+      box-shadow: 0 0 0 1px #0284c7;
+    }
   </style>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1970,20 +2838,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div>
           <div class="brand-title">Maynooth Connection Guard</div>
           <div class="brand-sub">Live bus tracking • Maynooth Station rail transfer protection</div>
-          <div class="sub" id="statusLine" style="margin-top:4px">Connecting to live TFI & Irish Rail feeds...</div>
+          <div class="sub" id="statusLine" role="status" aria-live="polite" style="margin-top:4px">Connecting to live TFI & Irish Rail feeds...</div>
         </div>
         <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px">
           <div style="display:flex;align-items:center;gap:6px">
-            <span class="brand-badge">NTA Smarter Travel</span>
             <button class="refresh-btn" type="button" onclick="loadData()">Refresh</button>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end">
             <div class="walk-toggle" role="group" aria-label="Walk time to Maynooth Station">
-              <span style="font-size:0.72rem;color:#94a3b8;padding:0 4px">Walk:</span>
+              <span class="walk-label">Walk:</span>
               <button type="button" id="walk3Btn" class="walk-opt active" aria-pressed="true" onclick="setWalkBuffer(3)">3m</button>
               <button type="button" id="walk6Btn" class="walk-opt" aria-pressed="false" onclick="setWalkBuffer(6)">6m</button>
             </div>
             <button type="button" id="largeTextBtn" class="refresh-btn" aria-pressed="false" onclick="toggleLargeText()" title="Increase text size">Aa+</button>
+            <button type="button" id="themeToggleBtn" class="refresh-btn" aria-pressed="false" onclick="toggleTheme()" title="Switch to light mode" aria-label="Switch to light mode">Light</button>
           </div>
         </div>
       </div>
@@ -1997,13 +2865,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           Combines live TFI bus locations and timetable updates with Irish Rail Maynooth departures to calculate realistic station walk buffers, flag untracked or delayed services early, and share anonymized commuter arrival checks.
         </div>
       </details>
-      <div class="pill-bar">
-    <button class="pill active" onclick="setTab('all', this)">All Maynooth</button>
-    <button class="pill" onclick="setTab('outbound', this)">Outbound (Leaving)</button>
-    <button class="pill" onclick="setTab('inbound', this)">Inbound (To Maynooth)</button>
-    <button class="pill" onclick="setTab('station', this)">Maynooth Station</button>
-    <button class="pill" onclick="setTab('campus', this)">MU Campus</button>
-    <button class="pill" onclick="setTab('analytics', this)">Reliability Data</button>
+      <div class="pill-bar" role="group" aria-label="Filter buses by area or direction">
+    <button type="button" class="pill active" data-tab="all" aria-pressed="true" onclick="setTab('all', this)">All Maynooth</button>
+    <button type="button" class="pill" data-tab="town" aria-pressed="false" onclick="setTab('town', this)">Town / Main St</button>
+    <button type="button" class="pill" data-tab="station" aria-pressed="false" onclick="setTab('station', this)">Maynooth Station</button>
+    <button type="button" class="pill" data-tab="campus" aria-pressed="false" onclick="setTab('campus', this)">MU Campus</button>
+    <button type="button" class="pill" data-tab="outbound" aria-pressed="false" onclick="setTab('outbound', this)">Outbound</button>
+    <button type="button" class="pill" data-tab="inbound" aria-pressed="false" onclick="setTab('inbound', this)">Inbound</button>
+    <button type="button" class="pill" data-tab="analytics" aria-pressed="false" onclick="setTab('analytics', this)">Reliability Data</button>
   </div>
 
   <div id="liveView">
@@ -2026,6 +2895,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <span class="legend-item"><span class="legend-dot" style="background:#22c55e"></span>On time</span>
               <span class="legend-item"><span class="legend-dot" style="background:#f59e0b"></span>Late (4m+)</span>
               <span class="legend-item"><span class="legend-dot" style="background:#ef4444"></span>No GPS / Likely No-Show</span>
+              <span class="legend-sep" aria-hidden="true">|</span>
+              <span class="legend-item"><span class="legend-dot" style="background:#64748b"></span>Passed</span>
+              <span class="legend-item"><span class="legend-dot legend-dot-target"></span>Your stop</span>
             </div>
           </div>
           <div class="map-controls">
@@ -2035,31 +2907,33 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
         <div class="map-preview-bar" id="mapPreviewBar" onclick="toggleMapPanel()">
           <span id="mapPreviewText">Map collapsed • tap to view live bus pins & station corridor</span>
-          <span style="color:#38bdf8;font-weight:700;white-space:nowrap">Show Map</span>
+          <span class="map-preview-cta">Show Map</span>
         </div>
         <div id="commuteMap"></div>
         <div class="map-status-strip" id="mapStatusStrip"></div>
       </div>
       <div class="rel-strip" id="routeReliabilityStrip"></div>
-            <div class="bus-search-wrap">
+      <div class="route-chip-bar" id="routeChipBar" role="group" aria-label="Quick filter by bus route"></div>
+      <div class="bus-search-wrap">
         <svg class="bus-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="11" cy="11" r="8"></circle>
           <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
         </svg>
-        <input type="search" id="busSearchInput" class="bus-search-input" placeholder="Search route, destination, or stop (e.g. 115, Enfield, C3)..." oninput="onBusSearchInput(this.value)" autocomplete="off" spellcheck="false" />
+        <input type="search" id="busSearchInput" class="bus-search-input" aria-label="Search route, destination, or stop" placeholder="Search route, destination, or stop (e.g. 115, Enfield, C3)..." oninput="onBusSearchInput(this.value)" autocomplete="off" spellcheck="false" />
         <button type="button" id="busSearchClear" class="bus-search-clear" onclick="clearBusSearch()" aria-label="Clear bus search">×</button>
       </div>
-      <div class="op-key-row">
-        <span><i class="op-key-dot" style="background:#dc2626"></i>Bus Éireann</span>
-        <span><i class="op-key-dot" style="background:#059669"></i>Go-Ahead</span>
-        <span><i class="op-key-dot" style="background:#2563eb"></i>Dublin Bus</span>
+      <div class="op-key-row" aria-label="Bus company colour key">
+        <span><i class="op-key-dot" style="background:#dc2626" aria-hidden="true"></i>Bus Éireann</span>
+        <span><i class="op-key-dot" style="background:#059669" aria-hidden="true"></i>Go-Ahead</span>
+        <span><i class="op-key-dot" style="background:#2563eb" aria-hidden="true"></i>Dublin Bus</span>
       </div>
+      <div class="filter-summary" id="filterSummary" role="status" aria-live="polite"></div>
       <div id="busesBox"></div>
   </div>
 
   <div id="analyticsView" style="display:none;"></div>
 
-  <div class="toast" id="toast">Report logged!</div>
+  <div class="toast" id="toast" role="status" aria-live="polite">Report logged!</div>
 
   <script>
     let currentTab = 'all';
@@ -2067,10 +2941,131 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const VOTED_KEY = 'mcg_voted_trips';
 
         let busSearchQuery = '';
+    const VALID_TABS = new Set(['all', 'town', 'station', 'campus', 'outbound', 'inbound', 'analytics']);
+    const TAB_LABELS = {
+      all: 'All Maynooth',
+      town: 'Town / Main St',
+      station: 'Maynooth Station',
+      campus: 'MU Campus',
+      outbound: 'Outbound',
+      inbound: 'Inbound',
+      analytics: 'Reliability Data'
+    };
+    const CORE_ROUTES = ['C3', 'C4', '115', 'W6'];
+    let currentRoute = 'all';
+
+    function escHtml(val) {
+      const a = String.fromCharCode(38);
+      return String(val ?? '')
+        .replace(/&/g, a + 'amp;')
+        .replace(/</g, a + 'lt;')
+        .replace(/>/g, a + 'gt;')
+        .replace(/"/g, a + 'quot;')
+        .replace(/'/g, a + '#39;');
+    }
+
+    function routeDotColor(rt) {
+      const r = String(rt || '').trim().toUpperCase();
+      if (['115', '115C', '22'].includes(r)) return '#dc2626';
+      if (r === 'W6') return '#059669';
+      return '#2563eb';
+    }
+
+    function setRouteFilter(routeCode) {
+      const raw = String(routeCode || '').trim().toUpperCase();
+      if (!raw || raw === 'ALL') {
+        currentRoute = 'all';
+      } else {
+        currentRoute = (currentRoute === raw) ? 'all' : raw;
+      }
+      syncUrlState('push');
+      if (typeof latestData !== 'undefined' && latestData) render();
+    }
+
+    function showAllForCurrentFilter() {
+      currentTab = 'all';
+      document.querySelectorAll('.pill-bar .pill[data-tab]').forEach(p => {
+        const isAct = p.dataset.tab === 'all';
+        p.classList.toggle('active', isAct);
+        p.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+      });
+      syncUrlState('push');
+      if (typeof latestData !== 'undefined' && latestData) render();
+    }
+
+    function resetBusFilters() {
+      currentTab = 'all';
+      currentRoute = 'all';
+      busSearchQuery = '';
+      const inp = document.getElementById('busSearchInput');
+      if (inp) inp.value = '';
+      const clearBtn = document.getElementById('busSearchClear');
+      if (clearBtn) clearBtn.style.display = 'none';
+      document.querySelectorAll('.pill-bar .pill[data-tab]').forEach(p => {
+        const isAct = p.dataset.tab === 'all';
+        p.classList.toggle('active', isAct);
+        p.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+      });
+      syncUrlState('push');
+      if (typeof latestData !== 'undefined' && latestData) render();
+    }
+
+    function syncUrlState(mode) {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        if (currentTab && currentTab !== 'all' && VALID_TABS.has(currentTab)) {
+          params.set('tab', currentTab);
+        } else {
+          params.delete('tab');
+        }
+        if (currentRoute && currentRoute !== 'all') {
+          params.set('route', currentRoute);
+        } else {
+          params.delete('route');
+        }
+        const trimmedQ = (busSearchQuery || '').trim();
+        if (trimmedQ) {
+          params.set('q', trimmedQ);
+        } else {
+          params.delete('q');
+        }
+        const qs = params.toString();
+        const nextUrl = window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash;
+        const currUrl = window.location.pathname + window.location.search + window.location.hash;
+        if (nextUrl === currUrl) return;
+        if (mode === 'push') {
+          window.history.pushState(null, '', nextUrl);
+        } else {
+          window.history.replaceState(null, '', nextUrl);
+        }
+      } catch (e) {}
+    }
+
+    function applyUrlState(shouldRender) {
+      const params = new URLSearchParams(window.location.search);
+      const rawTab = (params.get('tab') || 'all').toLowerCase().trim();
+      currentTab = VALID_TABS.has(rawTab) ? rawTab : 'all';
+      document.querySelectorAll('.pill-bar .pill[data-tab]').forEach(p => {
+        const isAct = p.dataset.tab === currentTab;
+        p.classList.toggle('active', isAct);
+        p.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+      });
+      const rawRoute = (params.get('route') || '').trim().toUpperCase().slice(0, 12);
+      currentRoute = (rawRoute && rawRoute !== 'ALL') ? rawRoute : 'all';
+      const rawQ = (params.get('q') || '').slice(0, 60);
+      busSearchQuery = rawQ;
+      const inp = document.getElementById('busSearchInput');
+      if (inp && inp.value !== rawQ) inp.value = rawQ;
+      const clearBtn = document.getElementById('busSearchClear');
+      if (clearBtn) clearBtn.style.display = rawQ.trim() ? 'inline-flex' : 'none';
+      if (shouldRender && typeof latestData !== 'undefined' && latestData) render();
+    }
+
     function onBusSearchInput(val) {
       busSearchQuery = String(val || '');
       const clearBtn = document.getElementById('busSearchClear');
       if (clearBtn) clearBtn.style.display = busSearchQuery.trim() ? 'inline-flex' : 'none';
+      syncUrlState('replace');
       if (typeof latestData !== 'undefined' && latestData) render();
     }
     function clearBusSearch() {
@@ -2087,11 +3082,23 @@ function getVoted() {
     }
 
     function setTab(tab, el) {
-      currentTab = tab;
-      document.querySelectorAll('.pill-bar .pill').forEach(p => p.classList.remove('active'));
-      el.classList.add('active');
-      render();
+      const safeTab = VALID_TABS.has(tab) ? tab : 'all';
+      currentTab = safeTab;
+      document.querySelectorAll('.pill-bar .pill[data-tab]').forEach(p => {
+        p.classList.remove('active');
+        p.setAttribute('aria-pressed', 'false');
+      });
+      const target = el || document.querySelector(`.pill-bar .pill[data-tab="${safeTab}"]`);
+      if (target) {
+        target.classList.add('active');
+        target.setAttribute('aria-pressed', 'true');
+      }
+      syncUrlState('push');
+      if (typeof latestData !== 'undefined' && latestData) render();
     }
+
+    window.addEventListener('popstate', () => applyUrlState(true));
+    applyUrlState(false);
 
     function showToast(msg) {
       const t = document.getElementById('toast');
@@ -2145,7 +3152,7 @@ function getVoted() {
           const delta = (typeof out.delta === 'number') ? out.delta : (isUndo ? -1 : (prevVerdict ? 0 : 1));
           if (latestData) {
             if (!latestData.crowd_tallies) latestData.crowd_tallies = {};
-            latestData.crowd_tallies[vKey] = out.tally || { ARRIVED: 0, GHOST: 0 };
+            latestData.crowd_tallies[vKey] = out.tally || { ARRIVED: 0, GHOST: 0, FULL: 0, FULL_ACTIVE: 0, FULL_EXPIRES_AT: 0 };
             if (latestData.buses) {
               latestData.buses.forEach(b => {
                 if (b.trip_id === tripId && b.service_date === serviceDate) {
@@ -2172,7 +3179,9 @@ function getVoted() {
             } else if (rStr === 'Irish Rail') {
               toastMsg = verdict === 'ARRIVED' ? `${verb}: Train Departed` : `${verb}: Train Delayed / Canceled`;
             } else {
-              toastMsg = verdict === 'ARRIVED' ? `${verb}: Bus Arrived` : `${verb}: Ghost Bus`;
+              if (verdict === 'ARRIVED') toastMsg = `${verb}: Bus Arrived`;
+              else if (verdict === 'FULL') toastMsg = `${verb}: Full / Drove Past (15m alert)`;
+              else toastMsg = `${verb}: Ghost Bus`;
             }
           }
           showToast(toastMsg);
@@ -2262,9 +3271,18 @@ function getVoted() {
     function renderAnalytics() {
       const a = latestData.analytics;
       const t = a.totals;
-      const totalEval = Math.max(1, Number(t.total_evaluated || 0));
-      const uniqueGhostCancel = Number(t.silent_ghosts || 0) + Number(t.official_canceled || 0);
-      const trueGhostRatePct = t.total_evaluated ? ((uniqueGhostCancel / totalEval) * 100).toFixed(1) : '0.0';
+      const silentGhosts = Number(t.silent_ghosts || 0);
+      const stalledGhosts = Number(t.stalled_ghosts || 0);
+      const officialCanceled = Number(t.official_canceled || 0);
+      const rawGhostEvents = silentGhosts + stalledGhosts + officialCanceled;
+      const tripGhosts = (typeof t.ghost_or_cancel === 'number') ? Number(t.ghost_or_cancel) : rawGhostEvents;
+      const ghostRatePct = (typeof t.ghost_rate_pct === 'number')
+        ? t.ghost_rate_pct.toFixed(1)
+        : (t.total_evaluated ? ((tripGhosts / Math.max(1, Number(t.total_evaluated))) * 100).toFixed(1) : '0.0');
+      const ghostWord = Number(t.crowd_confirmed_ghosts || 0) === 1 ? 'Ghost' : 'Ghosts';
+      const faultWord = Number(t.crowd_gps_faults || 0) === 1 ? 'GPS Fault' : 'GPS Faults';
+      const fullReports = Number(t.crowd_full_pass_ups || 0);
+      const kinematicRaw = Number(t.kinematic_delays || 0);
       const busRoutesOnly = (a.routes || []).filter(r => String(r.route || '').toLowerCase() !== 'rail');
       const maxRouteTotal = busRoutesOnly.length ? Math.max(...busRoutesOnly.map(r => r.total)) : 1;
 
@@ -2311,16 +3329,16 @@ function getVoted() {
             <div class="kpi-lbl">On-Time Performance (${t.clean_trips} of ${t.total_evaluated} clean)</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-val" style="color:var(--red)">${trueGhostRatePct}%</div>
-            <div class="kpi-lbl">Overall Ghost / Cancel Rate</div>
+            <div class="kpi-val" style="color:var(--red)">${ghostRatePct}%</div>
+            <div class="kpi-lbl">Ghost / Cancel Rate (${tripGhosts} of ${t.total_evaluated} trips)</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-val" style="color:var(--red)">${t.silent_ghosts}</div>
-            <div class="kpi-lbl">Unannounced no-shows (vs ${t.official_canceled} Official Canceled)</div>
+            <div class="kpi-val" style="color:var(--red)">${rawGhostEvents}</div>
+            <div class="kpi-lbl">Raw ghost alerts (${silentGhosts} silent • ${stalledGhosts} stalled/frozen • ${officialCanceled} canceled)</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val" style="color:var(--amber)">${t.heavy_delays}</div>
-            <div class="kpi-lbl">Heavy Delays (10+ mins)</div>
+            <div class="kpi-lbl">Heavy Delays (10+ mins, trip-level)</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val">${t.transfer_risks}</div>
@@ -2328,9 +3346,10 @@ function getVoted() {
           </div>
           <div class="kpi-card">
             <div class="kpi-val" style="color:var(--green)">${t.crowd_total}</div>
-            <div class="kpi-lbl">Commuter reports (${t.crowd_confirmed_ghosts} Ghosts • ${t.crowd_gps_faults} GPS Faults)</div>
+            <div class="kpi-lbl">Commuter reports (${t.crowd_confirmed_ghosts} ${ghostWord} • ${t.crowd_gps_faults} ${faultWord} • ${fullReports} Full)</div>
           </div>
         </div>
+        <div class="sub" style="margin:6px 2px 12px">Trip-level KPIs come from daily_summary.csv. Raw alert cards count baseline_events.csv rows (incl. ${kinematicRaw} KINEMATIC_DELAY_HIDDEN heuristic rows).</div>
 
         <div class="section-title">Reliability by route (red = no-show/canceled, amber = 10m+ late)</div>
         <div class="chart-card">${barsHtml}</div>
@@ -2373,6 +3392,22 @@ function getVoted() {
       if (typeof render === 'function') render();
     }
 
+    function applyThemeUI(isLight) {
+      const btn = document.getElementById('themeToggleBtn');
+      if (!btn) return;
+      btn.classList.toggle('active-a11y', isLight);
+      btn.setAttribute('aria-pressed', String(isLight));
+      btn.setAttribute('aria-label', isLight ? 'Switch to dark mode' : 'Switch to light mode');
+      btn.title = isLight ? 'Switch to dark mode' : 'Switch to light mode';
+      btn.textContent = isLight ? 'Dark' : 'Light';
+    }
+
+    function toggleTheme() {
+      const isLight = document.documentElement.classList.toggle('light-mode');
+      try { localStorage.setItem('mcg_theme', isLight ? 'light' : 'dark'); } catch (e) {}
+      applyThemeUI(isLight);
+    }
+
     function toggleLargeText() {
       const on = document.documentElement.classList.toggle('large-text');
       localStorage.setItem('mcg_large_text', on ? '1' : '0');
@@ -2384,6 +3419,11 @@ function getVoted() {
     }
 
     (function initA11yPrefs() {
+      let savedTheme = null;
+      try { savedTheme = localStorage.getItem('mcg_theme'); } catch (e) {}
+      const startLight = savedTheme === 'light';
+      document.documentElement.classList.toggle('light-mode', startLight);
+      applyThemeUI(startLight);
       if (localStorage.getItem('mcg_large_text') === '1') {
         document.documentElement.classList.add('large-text');
         const btn = document.getElementById('largeTextBtn');
@@ -2527,14 +3567,14 @@ function getVoted() {
         const xferVote = rawXferVote ? (typeof rawXferVote === 'string' ? rawXferVote : (rawXferVote.verdict || '')) : '';
         const xferDisabled = '';
         const xferTally = (latestData.crowd_tallies && latestData.crowd_tallies[xferKey]) || { ARRIVED: 0, GHOST: 0 };
-        const xferCountColor = xferTally.GHOST > 0 ? '#fca5a5' : (xferTally.ARRIVED > 0 ? '#86efac' : '#cbd5e1');
+        const xferTallyCls = xferTally.GHOST > 0 ? 'tally-bad' : (xferTally.ARRIVED > 0 ? 'tally-ok' : 'tally-muted');
         transferVerifyHtml = `
           <div class="hero-verify-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:10px;padding-top:8px;border-top:1px solid rgba(255,255,255,0.12);flex-wrap:wrap;">
-            <span class="xfer-tally-label" style="font-size:12px;color:${xferCountColor};font-weight:600;">Platform check: ${xferTally.ARRIVED} caught • ${xferTally.GHOST} missed</span>
+            <span class="xfer-tally-label ${xferTallyCls}" style="font-size:12px;font-weight:600;">Platform check: ${xferTally.ARRIVED} caught • ${xferTally.GHOST} missed</span>
             <div class="verify-pills">
               <button type="button" class="btn btn-ok ${xferVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${xferDisabled} title="${xferVote === 'ARRIVED' ? 'Tap again to undo' : (xferVote === 'GHOST' ? 'Tap to switch' : '')}" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','ARRIVED')">${xferVote === 'ARRIVED' ? '✓ ' : ''}Caught train</button>
               <button type="button" class="btn btn-bad ${xferVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${xferDisabled} title="${xferVote === 'GHOST' ? 'Tap again to undo' : (xferVote === 'ARRIVED' ? 'Tap to switch' : '')}" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','GHOST')">${xferVote === 'GHOST' ? '✓ ' : ''}Missed train</button>
-              ${xferVote ? `<button type="button" class="btn" style="background:transparent;border:1px solid rgba(148,163,184,0.45);color:#cbd5e1;" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','UNDO')">Undo</button>` : ''}
+              ${xferVote ? `<button type="button" class="btn btn-undo" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(xferTripId)}'),'${todayStr}',decodeURIComponent('${encodeURIComponent(xferRoute)}'),'Maynooth Station Transfer','${activeTransferCheck.status}','UNDO')">Undo</button>` : ''}
             </div>
           </div>
         `;
@@ -2574,11 +3614,11 @@ function getVoted() {
       if (!latestData || !latestData.analytics) return;
 
       const t = latestData.analytics.totals || {};
-      const totalGhosts = Number(t.silent_ghosts || 0) + Number(t.official_canceled || 0);
+      const totalGhosts = Number(t.silent_ghosts || 0) + Number(t.stalled_ghosts || 0) + Number(t.official_canceled || 0);
       if (impactEl) {
         impactEl.innerHTML = `
           <span><strong>${t.total_evaluated || 0}</strong> trips monitored • <strong>${totalGhosts}</strong> no-shows or cancellations flagged</span>
-          <span style="color:#86efac;font-weight:700">${t.crowd_total || 0} student verifications</span>
+          <span class="impact-verif-count">${t.crowd_total || 0} student verifications</span>
         `;
       }
 
@@ -2599,8 +3639,14 @@ function getVoted() {
 
     function render() {
       if (!latestData) return;
-      document.getElementById('statusLine').textContent =
-        `Updated ${latestData.updated_at} • ${latestData.stats.ghost_or_cancel} active ghost/cancel • ${latestData.stats.transfer_risks} train risks`;
+      connectionErrorActive = false;
+      if (latestData.updated_at && latestData.updated_at !== lastServerStamp) {
+        lastServerStamp = latestData.updated_at;
+        lastFreshUpdateMs = Date.now();
+      } else if (!lastFreshUpdateMs) {
+        lastFreshUpdateMs = Date.now();
+      }
+      updateStatusLine();
 
       const wb = document.getElementById('warnBanner');
       if (wb) {
@@ -2638,39 +3684,90 @@ function getVoted() {
         const trStatus = (tr.late_mins && tr.late_mins > 0) ? `DELAYED_${tr.late_mins}M` : 'ON_TIME';
         const trStopLabel = `Maynooth Station -> ${tr.destination || 'Train'}`;
         const trTally = (latestData.crowd_tallies && latestData.crowd_tallies[trKey]) || { ARRIVED: 0, GHOST: 0 };
-        const trCountColor = trTally.GHOST > 0 ? '#fca5a5' : (trTally.ARRIVED > 0 ? '#86efac' : '#94a3b8');
+        const trTallyCls = trTally.GHOST > 0 ? 'tally-bad' : (trTally.ARRIVED > 0 ? 'tally-ok' : 'tally-muted');
         return `
         <div class="train-card ${idx === 0 ? 'train-primary' : 'train-secondary'}">
           ${idx === 0 ? '<div class="train-tag">Next Departure</div>' : ''}
           <div class="train-dest">To ${tr.destination}</div>
           <div class="train-meta">Dep ${tr.exp_depart} • Due in <strong>${tr.due_in}m</strong> ${tr.late_mins > 0 ? `(+${tr.late_mins}m late)` : ''}</div>
-          <div class="train-tally-label" style="font-size:11.5px;color:${trCountColor};margin-top:6px;font-weight:600;">${trTally.ARRIVED} departed • ${trTally.GHOST} delayed/canceled</div>
+          <div class="train-tally-label ${trTallyCls}" style="font-size:11.5px;margin-top:6px;font-weight:600;">${trTally.ARRIVED} departed • ${trTally.GHOST} delayed/canceled</div>
           <div class="verify-pills" style="margin-top:6px;flex-wrap:wrap;">
             <button type="button" class="btn btn-ok ${trVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${trDisabled} title="${trVote === 'ARRIVED' ? 'Tap again to undo' : (trVote === 'GHOST' ? 'Tap to switch' : '')}" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','ARRIVED')">${trVote === 'ARRIVED' ? '✓ ' : ''}Departed</button>
             <button type="button" class="btn btn-bad ${trVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${trDisabled} title="${trVote === 'GHOST' ? 'Tap again to undo' : (trVote === 'ARRIVED' ? 'Tap to switch' : '')}" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','GHOST')">${trVote === 'GHOST' ? '✓ ' : ''}Delayed / Canceled</button>
-            ${trVote ? `<button type="button" class="btn" style="background:transparent;border:1px solid rgba(148,163,184,0.45);color:#cbd5e1;" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','UNDO')">Undo</button>` : ''}
+            ${trVote ? `<button type="button" class="btn btn-undo" onclick="sendVerify(decodeURIComponent('${encodeURIComponent(schedDep)}'),'${todayTrainDate}','Irish Rail',decodeURIComponent('${encodeURIComponent(trStopLabel)}'),'${trStatus}','UNDO')">Undo</button>` : ''}
           </div>
         </div>
       `;
       }).join('') || '<div class="sub">No departing trains in window.</div>';
 
+      const matchesTabFn = (b, tab) => {
+        if (tab === 'outbound') return b.maynooth_flow === 'OUTBOUND' || b.maynooth_flow === 'THROUGH';
+        if (tab === 'inbound') return b.maynooth_flow === 'INBOUND' || b.maynooth_flow === 'THROUGH';
+        if (tab === 'all') return true;
+        return b.stop_zone === tab;
+      };
+      const isBoardableFn = (b) => !(b.stop_role === 'TERMINUS' || b.pickup_type === '1');
+      const countUniqueTrips = (arr) => new Set(arr.map(b => `${b.service_date}|${b.trip_id}`)).size;
+
       const qSearch = (busSearchQuery || '').trim().toLowerCase();
-      const seenTripsAll = new Set();
-      const filteredBuses = latestData.buses.filter(b => {
+      const matchesRouteAndSearch = (b) => {
+        const bRoute = String(b.route || '').trim().toUpperCase();
+        if (currentRoute !== 'all' && bRoute !== currentRoute) return false;
         if (qSearch) {
           const hay = `${b.route || ''} ${b.headsign || ''} ${b.stop_name || ''} ${b.operator || ''}`.toLowerCase();
           if (!hay.includes(qSearch)) return false;
         }
+        return true;
+      };
+
+      const tabPoolBoardable = latestData.buses.filter(b => matchesTabFn(b, currentTab) && isBoardableFn(b));
+      const allPoolBoardable = latestData.buses.filter(b => isBoardableFn(b));
+      const extraRoutes = Array.from(new Set(
+        allPoolBoardable
+          .map(b => String(b.route || '').trim().toUpperCase())
+          .filter(r => r && !CORE_ROUTES.includes(r))
+      )).sort();
+      const chipRoutes = [...CORE_ROUTES, ...extraRoutes];
+      if (currentRoute !== 'all' && !chipRoutes.includes(currentRoute)) chipRoutes.push(currentRoute);
+
+      const tabTotalTrips = countUniqueTrips(tabPoolBoardable);
+      const chipBar = document.getElementById('routeChipBar');
+      if (chipBar) {
+        const allChipHtml = `<button type="button" class="route-chip ${currentRoute === 'all' ? 'active' : ''}" aria-pressed="${currentRoute === 'all' ? 'true' : 'false'}" onclick="setRouteFilter('all')">All routes <span class="route-chip-count">${tabTotalTrips}</span></button>`;
+        const restHtml = chipRoutes.map(rt => {
+          const cnt = countUniqueTrips(tabPoolBoardable.filter(b => String(b.route || '').trim().toUpperCase() === rt));
+          const isAct = currentRoute === rt;
+          const safeRt = escHtml(rt);
+          const jsRt = encodeURIComponent(rt);
+          return `<button type="button" class="route-chip ${isAct ? 'active' : ''} ${cnt === 0 ? 'is-empty' : ''}" aria-pressed="${isAct ? 'true' : 'false'}" aria-label="Route ${safeRt}, ${cnt} upcoming ${cnt === 1 ? 'bus' : 'buses'} in ${escHtml(TAB_LABELS[currentTab] || currentTab)}" onclick="setRouteFilter(decodeURIComponent('${jsRt}'))"><span class="route-chip-dot" style="background:${routeDotColor(rt)}" aria-hidden="true"></span>${safeRt} <span class="route-chip-count">${cnt}</span></button>`;
+        }).join('');
+        chipBar.innerHTML = allChipHtml + restHtml;
+      }
+
+      const seenTripsAll = new Set();
+      const filteredBuses = latestData.buses.filter(b => {
+        if (!matchesRouteAndSearch(b)) return false;
+        if (!matchesTabFn(b, currentTab)) return false;
         if (currentTab === 'all') {
           const tKey = `${b.service_date}|${b.trip_id}`;
           if (seenTripsAll.has(tKey)) return false;
           seenTripsAll.add(tKey);
           return true;
         }
-        if (currentTab === 'outbound') return b.maynooth_flow === 'OUTBOUND' || b.maynooth_flow === 'THROUGH';
-        if (currentTab === 'inbound') return b.maynooth_flow === 'INBOUND' || b.maynooth_flow === 'THROUGH';
-        return b.stop_zone === currentTab;
+        return true;
       });
+
+      const allCountForFilter = countUniqueTrips(allPoolBoardable.filter(matchesRouteAndSearch));
+      const filterAreaName = TAB_LABELS[currentTab] || currentTab;
+      const shownTripCount = countUniqueTrips(filteredBuses.filter(isBoardableFn));
+      const hasExtraFilter = currentTab !== 'all' || currentRoute !== 'all' || Boolean(qSearch);
+      const summaryEl = document.getElementById('filterSummary');
+      if (summaryEl) {
+        const routePart = currentRoute !== 'all' ? ` • Route ${escHtml(currentRoute)}` : '';
+        const qPart = qSearch ? ` • "${escHtml(busSearchQuery.trim())}"` : '';
+        const tripWord = shownTripCount === 1 ? 'trip' : 'trips';
+        summaryEl.innerHTML = `<span>Showing <strong>${shownTripCount}</strong> upcoming ${tripWord} in <strong>${escHtml(filterAreaName)}</strong>${routePart}${qPart}</span>${hasExtraFilter ? '<button type="button" class="filter-reset-btn" onclick="resetBusFilters()">Reset filters</button>' : ''}`;
+      }
 
       const busesBox = document.getElementById('busesBox');
       try {
@@ -2763,14 +3860,27 @@ function getVoted() {
         const voteTime = (rawVote && typeof rawVote === 'object' && rawVote.time) ? rawVote.time : null;
         const arrivedDisabled = isCanceled ? 'disabled' : '';
         const ghostDisabled = isTerminating ? 'disabled' : '';
+        const fullDisabled = (isCanceled || isTerminating) ? 'disabled' : '';
+        const fullExpMs = Number(b.crowd.FULL_EXPIRES_AT || 0);
+        const fullActive = (fullExpMs > 0 && Date.now() > fullExpMs) ? 0 : Number(b.crowd.FULL_ACTIVE || 0);
+        const fullMinsLeft = fullExpMs > Date.now() ? Math.max(1, Math.ceil((fullExpMs - Date.now()) / 60000)) : 0;
 
         let crowdSummary = 'At the stop?';
+        const summaryParts = [];
         if (b.crowd.ARRIVED > 0) {
           const unit = b.crowd.ARRIVED === 1 ? 'commuter' : 'commuters';
-          crowdSummary = `${b.crowd.ARRIVED} ${unit} confirmed arrived${voteTime && userVote === 'ARRIVED' ? ` (you at ${voteTime})` : ''}`;
-        } else if (b.crowd.GHOST > 0) {
+          summaryParts.push(`${b.crowd.ARRIVED} ${unit} confirmed arrived${voteTime && userVote === 'ARRIVED' ? ` (you at ${voteTime})` : ''}`);
+        }
+        if (fullActive > 0) {
+          const unit = fullActive === 1 ? 'commuter' : 'commuters';
+          summaryParts.push(`${fullActive} ${unit} reported full/drove past${fullMinsLeft ? ` (${fullMinsLeft}m left)` : ''}${voteTime && userVote === 'FULL' ? ` (you at ${voteTime})` : ''}`);
+        }
+        if (b.crowd.GHOST > 0) {
           const unit = b.crowd.GHOST === 1 ? 'commuter' : 'commuters';
-          crowdSummary = `${b.crowd.GHOST} ${unit} reported no-show${voteTime && userVote === 'GHOST' ? ` (you at ${voteTime})` : ''}`;
+          summaryParts.push(`${b.crowd.GHOST} ${unit} reported no-show${voteTime && userVote === 'GHOST' ? ` (you at ${voteTime})` : ''}`);
+        }
+        if (summaryParts.length) {
+          crowdSummary = summaryParts.join(' • ');
         }
 
         const primaryTag = statusBadge(b).replace(/\s\?\s/g, ' • ');
@@ -2805,9 +3915,10 @@ function getVoted() {
             <div class="verify-bar" onclick="event.stopPropagation()">
               <span class="verify-label">${crowdSummary}</span>
               <div class="verify-pills">
-                <button class="btn btn-ok ${userVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${arrivedDisabled} title="${userVote === 'ARRIVED' ? 'Tap again to undo' : (userVote === 'GHOST' ? 'Tap to switch to Arrived' : '')}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','ARRIVED')">${userVote === 'ARRIVED' ? '✓ ' : ''}Arrived (${b.crowd.ARRIVED})</button>
-                <button class="btn btn-bad ${userVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${ghostDisabled} title="${userVote === 'GHOST' ? 'Tap again to undo' : (userVote === 'ARRIVED' ? 'Tap to switch to No-show' : '')}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','GHOST')">${userVote === 'GHOST' ? '✓ ' : ''}No-show (${b.crowd.GHOST})</button>
-                ${userVote ? `<button type="button" class="btn" style="background:transparent;border:1px solid rgba(148,163,184,0.45);color:#cbd5e1;" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','UNDO')">Undo</button>` : ''}
+                <button class="btn btn-ok ${userVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${arrivedDisabled} title="${userVote === 'ARRIVED' ? 'Tap again to undo' : (userVote ? 'Tap to switch to Arrived' : '')}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','ARRIVED')">${userVote === 'ARRIVED' ? '✓ ' : ''}Arrived (${b.crowd.ARRIVED})</button>
+                <button class="btn ${userVote === 'FULL' ? 'btn-voted btn-pop' : ''}" ${fullDisabled} style="border-color:rgba(245,158,11,.55);color:var(--amber)" title="${userVote === 'FULL' ? 'Tap again to undo' : (userVote ? 'Tap to switch to Full / Drove past' : 'Expires from live card after 15 mins')}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','FULL')">${userVote === 'FULL' ? '✓ ' : ''}Full / Passed (${fullActive})</button>
+                <button class="btn btn-bad ${userVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${ghostDisabled} title="${userVote === 'GHOST' ? 'Tap again to undo' : (userVote ? 'Tap to switch to No-show' : '')}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','GHOST')">${userVote === 'GHOST' ? '✓ ' : ''}No-show (${b.crowd.GHOST})</button>
+                ${userVote ? `<button type="button" class="btn btn-undo" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','UNDO')">Undo</button>` : ''}
               </div>
             </div>
           </div>
@@ -2816,7 +3927,28 @@ function getVoted() {
 
       let finalHtml = boardableBuses.map(b => renderBusCard(b, false)).join('');
       if (!finalHtml) {
-        finalHtml = '<div class="sub">No boardable buses scheduled in the next 75 minutes for this filter.</div>';
+        const activeDesc = currentRoute !== 'all'
+          ? `Route ${escHtml(currentRoute)}`
+          : (qSearch ? `"${escHtml(busSearchQuery.trim())}"` : 'buses');
+        if (currentTab !== 'all' && allCountForFilter > 0) {
+          const unit = allCountForFilter === 1 ? 'trip is' : 'trips are';
+          finalHtml = `<div class="empty-state-box">
+            <div class="empty-state-title">No ${activeDesc} at ${escHtml(filterAreaName)} right now</div>
+            <div class="empty-state-sub">${allCountForFilter} upcoming ${activeDesc} ${unit} running elsewhere in Maynooth.</div>
+            <div class="empty-state-actions">
+              <button type="button" class="empty-state-btn" onclick="showAllForCurrentFilter()">Show ${allCountForFilter} in All Maynooth</button>
+              <button type="button" class="empty-state-btn secondary" onclick="resetBusFilters()">Clear all filters</button>
+            </div>
+          </div>`;
+        } else {
+          finalHtml = `<div class="empty-state-box">
+            <div class="empty-state-title">No ${activeDesc} in the next 75 minutes</div>
+            <div class="empty-state-sub">Checked ${escHtml(filterAreaName)}. Try showing all routes or areas.</div>
+            <div class="empty-state-actions">
+              ${hasExtraFilter ? '<button type="button" class="empty-state-btn" onclick="resetBusFilters()">Show all Maynooth buses</button>' : ''}
+            </div>
+          </div>`;
+        }
       }
       if (terminatingBuses.length > 0) {
         finalHtml += `<div class="term-divider">Arriving Only • Terminates Here (Cannot Board)</div>`;
@@ -2834,17 +3966,173 @@ function getVoted() {
           setTimeout(loadData, 4000);
         }
       } catch (e) {
+        connectionErrorActive = true;
         document.getElementById('statusLine').textContent = 'Connection error — retrying...';
       }
     }
 
+    let lastServerStamp = null;
+    let lastFreshUpdateMs = 0;
+    let connectionErrorActive = false;
+
+    function updateStatusLine() {
+      if (!latestData || connectionErrorActive || document.hidden) return;
+      const el = document.getElementById('statusLine');
+      if (!el) return;
+      const secs = lastFreshUpdateMs ? Math.max(0, Math.floor((Date.now() - lastFreshUpdateMs) / 1000)) : 0;
+      const ageTxt = secs >= 60
+        ? `${Math.floor(secs / 60)}m ${secs % 60}s ago`
+        : `${secs}s ago`;
+      el.textContent =
+        `Updated ${latestData.updated_at} (${ageTxt}) • ${latestData.stats.ghost_or_cancel} active ghost/cancel • ${latestData.stats.transfer_risks} train risks`;
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) updateStatusLine();
+    });
+
     loadData();
     setInterval(loadData, 45000);
+    setInterval(updateStatusLine, 1000);
   
     let commuteMap = null;
     let stopLayer = null;
     let busLayer = null;
     let focusLineLayer = null;
+    let selectedTripId = null;
+    let selectedRouteNote = '';
+    let routeFetchSeq = 0;
+    let activeRouteTips = [];
+    let selectedHaloMarker = null;
+    const tripRouteCache = {};
+    const busPrevPos = {};
+    let popupHoldTimer = null;
+    let popupCloseTimer = null;
+
+    function clearPopupFadeTimers() {
+      if (popupHoldTimer) { clearTimeout(popupHoldTimer); popupHoldTimer = null; }
+      if (popupCloseTimer) { clearTimeout(popupCloseTimer); popupCloseTimer = null; }
+    }
+
+    function schedulePopupAutoFade(popup, delayMs = 5000) {
+      clearPopupFadeTimers();
+      const el = popup && popup.getElement ? popup.getElement() : null;
+      if (el) el.classList.remove('auto-fade-out');
+      popupHoldTimer = setTimeout(() => {
+        if (!commuteMap || !popup || !commuteMap.hasLayer(popup)) return;
+        const curEl = popup.getElement ? popup.getElement() : null;
+        if (curEl) curEl.classList.add('auto-fade-out');
+        popupCloseTimer = setTimeout(() => {
+          if (commuteMap && popup && commuteMap.hasLayer(popup)) {
+            commuteMap.closePopup(popup);
+          }
+        }, 460);
+      }, delayMs);
+    }
+
+    function calcBearingDeg(lat1, lon1, lat2, lon2) {
+      const cosLat = Math.cos(((lat1 + lat2) * 0.5) * Math.PI / 180);
+      const dx = (lon2 - lon1) * cosLat;
+      const dy = lat2 - lat1;
+      if (dx === 0 && dy === 0) return null;
+      return (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
+    }
+
+    function getShapeBearing(tripId, lat, lon) {
+      const cached = tripRouteCache[tripId];
+      if (!cached || !cached.found) return null;
+      const pts = (Array.isArray(cached.points) && cached.points.length >= 2)
+        ? cached.points
+        : (Array.isArray(cached.stops) ? cached.stops.map(s => [s.lat, s.lon]) : []);
+      if (pts.length < 2) return null;
+      const cosLat = 0.5966;
+      let bestDistSq = Infinity;
+      let bestIdx = -1;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const ax = pts[i][1] * cosLat, ay = pts[i][0];
+        const bx = pts[i + 1][1] * cosLat, by = pts[i + 1][0];
+        const px = lon * cosLat, py = lat;
+        const dx = bx - ax, dy = by - ay;
+        const lenSq = dx * dx + dy * dy;
+        let t = lenSq > 0 ? ((px - ax) * dx + (py - ay) * dy) / lenSq : 0;
+        t = t < 0 ? 0 : (t > 1 ? 1 : t);
+        const cx = ax + t * dx, cy = ay + t * dy;
+        const dSq = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+        if (dSq < bestDistSq) { bestDistSq = dSq; bestIdx = i; }
+      }
+      if (bestIdx < 0 || bestDistSq > 0.0036 * 0.0036) return null;
+      for (let j = bestIdx; j < pts.length - 1; j++) {
+        const d = calcBearingDeg(pts[j][0], pts[j][1], pts[j + 1][0], pts[j + 1][1]);
+        if (d !== null) return d;
+      }
+      return null;
+    }
+
+    function getBusColor(b) {
+      const delayVal = Number(b.delay_mins || 0);
+      if (['CANCELED', 'SILENT_GHOST_RISK', 'CROWD_CONFIRMED_GHOST', 'STALE_GPS', 'STALLED_GHOST'].includes(b.status)) {
+        return '#ef4444';
+      }
+      if (b.status === 'HEAVY_DELAY' || delayVal >= 4 || (b.gps_eta_mins !== null && b.gps_eta_mins >= b.mins_away + 5)) {
+        return '#f59e0b';
+      }
+      return '#22c55e';
+    }
+
+    function getBusBearing(b, lat, lon) {
+      const tid = b && b.trip_id;
+      if (b && b.bus_bearing !== null && b.bus_bearing !== undefined && Number.isFinite(Number(b.bus_bearing))) {
+        const liveDeg = ((Number(b.bus_bearing) % 360) + 360) % 360;
+        if (tid) busPrevPos[tid] = { lat, lon, bearing: liveDeg };
+        return liveDeg;
+      }
+      if (tid) {
+        const shapeDeg = getShapeBearing(tid, lat, lon);
+        if (shapeDeg !== null) {
+          busPrevPos[tid] = { lat, lon, bearing: shapeDeg };
+          return shapeDeg;
+        }
+        const prev = busPrevPos[tid];
+        if (prev && Number.isFinite(prev.lat) && Number.isFinite(prev.lon)) {
+          const distM = Math.hypot((lat - prev.lat) * 111132, (lon - prev.lon) * 66300);
+          if (distM >= 25) {
+            const moveDeg = calcBearingDeg(prev.lat, prev.lon, lat, lon);
+            if (moveDeg !== null) {
+              busPrevPos[tid] = { lat, lon, bearing: moveDeg };
+              return moveDeg;
+            }
+          } else if (prev.bearing !== null && prev.bearing !== undefined) {
+            return prev.bearing;
+          }
+        } else {
+          busPrevPos[tid] = { lat, lon, bearing: null };
+        }
+      }
+      return null;
+    }
+
+    function buildBusDivIcon(b, lat, lon, bg) {
+      const deg = getBusBearing(b, lat, lon);
+      let arrowHtml = '';
+      if (deg !== null && Number.isFinite(deg)) {
+        const rad = (deg - 90) * Math.PI / 180;
+        const ux = Math.cos(rad);
+        const uy = Math.sin(rad);
+        const dist = 1 / Math.hypot(ux / 28.0, uy / 17.0);
+        const ax = (22 + ux * dist).toFixed(1);
+        const ay = (11 + uy * dist).toFixed(1);
+        arrowHtml = `<svg class="bus-dir-arrow" viewBox="0 0 12 12" style="left:${ax}px;top:${ay}px;transform:translate(-50%,-50%) rotate(${Math.round(deg)}deg)" aria-hidden="true"><path d="M6 1L10.6 10.2L6 8L1.4 10.2Z" fill="${bg}"/></svg>`;
+      }
+      const shDist = (b && b.bus_shape_dist_km !== null && b.bus_shape_dist_km !== undefined) ? Number(b.bus_shape_dist_km) : null;
+      const isOffRoute = shDist !== null && Number.isFinite(shDist) && shDist >= 1.5;
+      const pinCls = isOffRoute ? 'bus-pin is-offroute' : 'bus-pin';
+      return L.divIcon({
+        className: '',
+        html: `<div class="bus-pin-wrap">${arrowHtml}<div class="${pinCls}" style="background:${bg}">${escHtml(b.route)}</div></div>`,
+        iconSize: [44, 22],
+        iconAnchor: [22, 11]
+      });
+    }
     let busMarkersById = {};
     let lastRenderedBuses = [];
     let lastRenderedStops = {};
@@ -2872,11 +4160,45 @@ function getVoted() {
       commuteMap = L.map('commuteMap', { zoomControl: true }).setView([53.3812, -6.5935], 14);
       L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 18,
-        attribution: '? OpenStreetMap contributors'
+        attribution: '© OpenStreetMap contributors'
       }).addTo(commuteMap);
       stopLayer = L.layerGroup().addTo(commuteMap);
       busLayer = L.layerGroup().addTo(commuteMap);
       focusLineLayer = L.layerGroup().addTo(commuteMap);
+      commuteMap.on('zoomend', updateRouteTipVisibility);
+      commuteMap.on('popupopen', (ev) => {
+        const popup = ev.popup;
+        if (!popup || popup.options.className !== 'bus-info-popup') return;
+        schedulePopupAutoFade(popup, 5000);
+        const el = popup.getElement ? popup.getElement() : null;
+        if (el && !el.dataset.fadeBound) {
+          el.dataset.fadeBound = '1';
+          el.addEventListener('mouseenter', () => {
+            clearPopupFadeTimers();
+            el.classList.remove('auto-fade-out');
+          });
+          el.addEventListener('mouseleave', () => {
+            if (commuteMap && commuteMap.hasLayer(popup)) schedulePopupAutoFade(popup, 2500);
+          });
+        }
+      });
+      commuteMap.on('popupclose', () => {
+        clearPopupFadeTimers();
+      });
+    }
+
+    function clearSelectedRoute() {
+      routeFetchSeq += 1;
+      selectedTripId = null;
+      selectedRouteNote = '';
+      activeRouteTips = [];
+      selectedHaloMarker = null;
+      if (focusLineLayer) focusLineLayer.clearLayers();
+      Object.values(busMarkersById || {}).forEach(m => {
+        try { m.setZIndexOffset(0); } catch (e) {}
+      });
+      const strip = document.getElementById('mapStatusStrip');
+      if (strip) strip.style.display = 'none';
     }
 
     function resetMapView() {
@@ -2885,9 +4207,7 @@ function getVoted() {
         syncMapVisibilityUI();
       }
       initCommuteMap();
-      if (focusLineLayer) focusLineLayer.clearLayers();
-      const strip = document.getElementById('mapStatusStrip');
-      if (strip) strip.style.display = 'none';
+      clearSelectedRoute();
       if (commuteMap) {
         commuteMap.invalidateSize();
         commuteMap.setView([53.3812, -6.5935], 14);
@@ -2916,27 +4236,319 @@ function getVoted() {
       return [53.3779, -6.5897]; // Default to Maynooth Station hub
     }
 
-    function updateMapBottomStrip(b) {
+    function updateMapBottomStrip(b, routeNote) {
       const strip = document.getElementById('mapStatusStrip');
       if (!strip || !b) return;
+      if (routeNote !== undefined) selectedRouteNote = routeNote;
       const etaPhrase = b.status === 'CANCELED'
         ? 'Canceled'
-        : (b.mins_away <= 0 ? `Due at ${b.stop_name}` : `Arrives ${b.stop_name} in ${b.mins_away} min (Pred ${b.pred_time})`);
-      strip.innerHTML = `<strong>Route ${b.route}</strong> • ${b.headsign} • <strong>${etaPhrase}</strong><div style="color:#94a3b8;margin-top:2px">${b.diagnostic || ''}</div>`;
+        : (b.mins_away <= 0 ? `Due at ${escHtml(b.stop_name)}` : `Arrives ${escHtml(b.stop_name)} in ${b.mins_away} min (Pred ${escHtml(b.pred_time)})`);
+      const shDist = (b.bus_shape_dist_km !== null && b.bus_shape_dist_km !== undefined) ? Number(b.bus_shape_dist_km) : null;
+      const offPrefix = (shDist !== null && Number.isFinite(shDist) && shDist >= 1.5)
+        ? `${b.trip_started ? 'Off route' : 'Pre-trip GPS'} (${shDist.toFixed(1)} km from line) • `
+        : '';
+      const fullNote = offPrefix + (selectedRouteNote || '');
+      const noteHtml = fullNote ? `<div class="map-strip-note">${escHtml(fullNote)}</div>` : '';
+      strip.innerHTML = `
+        <div class="map-strip-row">
+          <div class="map-strip-main">
+            <strong>Route ${escHtml(b.route)}</strong> • ${escHtml(b.headsign || 'Maynooth')} • <strong>${etaPhrase}</strong>
+            ${noteHtml}
+            <div class="map-strip-diag">${escHtml(b.diagnostic || '')}</div>
+          </div>
+          <button type="button" class="map-strip-clear" onclick="clearSelectedRoute()">Clear route</button>
+        </div>
+      `;
       strip.style.display = 'block';
+    }
+
+    function formatMinHHMM(totalMin) {
+      const m = ((Math.round(totalMin) % 1440) + 1440) % 1440;
+      return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+    }
+
+    function findTargetStopIdx(stops, bus) {
+      if (!stops || !stops.length) return -1;
+      if (bus && bus.stop_id) {
+        const byId = stops.findIndex(s => s.stop_id === bus.stop_id);
+        if (byId >= 0) return byId;
+      }
+      const targetName = String((bus && bus.stop_name) || '').trim().toLowerCase();
+      if (targetName) {
+        const exact = stops.findIndex(s => String(s.name || '').trim().toLowerCase() === targetName);
+        if (exact >= 0) return exact;
+        const partial = stops.findIndex(s => {
+          const nm = String(s.name || '').trim().toLowerCase();
+          return nm && (nm.includes(targetName) || targetName.includes(nm));
+        });
+        if (partial >= 0) return partial;
+      }
+      const [tLat, tLon] = getTargetStopCoords(bus);
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      stops.forEach((s, i) => {
+        const d = Math.hypot((s.lat - tLat) * 111132, (s.lon - tLon) * 66300);
+        if (d < bestDist) { bestDist = d; bestIdx = i; }
+      });
+      return bestDist <= 1200 ? bestIdx : -1;
+    }
+
+    function findNearestStopIdx(stops, lat, lon) {
+      let bestIdx = -1;
+      let bestDist = Infinity;
+      stops.forEach((s, i) => {
+        const d = Math.hypot((s.lat - lat) * 111132, (s.lon - lon) * 66300);
+        if (d < bestDist) { bestDist = d; bestIdx = i; }
+      });
+      return { idx: bestIdx, dist: bestDist };
+    }
+
+    function updateRouteTipVisibility() {
+      if (!commuteMap || !activeRouteTips.length) return;
+      const ordered = activeRouteTips.slice().sort((a, b) => b.priority - a.priority);
+      const placed = [];
+      if (Array.isArray(lastRenderedBuses)) {
+        lastRenderedBuses.forEach(b => {
+          const bLat = Number(b.bus_lat);
+          const bLon = Number(b.bus_lon);
+          if (!Number.isFinite(bLat) || !Number.isFinite(bLon) || (bLat === 0 && bLon === 0)) return;
+          try {
+            const bpt = commuteMap.latLngToContainerPoint([bLat, bLon]);
+            const isSel = selectedTripId && b.trip_id === selectedTripId;
+            const hw = isSel ? 34 : 26;
+            const hh = isSel ? 22 : 15;
+            placed.push({ x1: bpt.x - hw, y1: bpt.y - hh, x2: bpt.x + hw, y2: bpt.y + hh });
+          } catch (e) {}
+        });
+      }
+      ordered.forEach(item => {
+        const el = item.tip.getElement();
+        if (!el) return;
+        let pt;
+        try {
+          pt = commuteMap.latLngToContainerPoint([item.lat, item.lon]);
+        } catch (e) {
+          return;
+        }
+        const x1 = pt.x + 8;
+        const y1 = pt.y - item.h / 2;
+        const x2 = x1 + item.w;
+        const y2 = y1 + item.h;
+        const pad = 6;
+        const overlaps = placed.some(r => !(x2 + pad < r.x1 || x1 - pad > r.x2 || y2 + pad < r.y1 || y1 - pad > r.y2));
+        if (!overlaps || item.priority >= 3) {
+          el.classList.remove('tip-hidden');
+          placed.push({ x1, y1, x2, y2 });
+        } else {
+          el.classList.add('tip-hidden');
+        }
+      });
+    }
+
+    function clearBusHalo() {
+      if (selectedHaloMarker && focusLineLayer) {
+        try { focusLineLayer.removeLayer(selectedHaloMarker); } catch (e) {}
+      }
+      selectedHaloMarker = null;
+    }
+
+    function drawBusHalo(lat, lon) {
+      clearBusHalo();
+      if (!focusLineLayer || !Number.isFinite(lat) || !Number.isFinite(lon)) return;
+      selectedHaloMarker = L.circleMarker([lat, lon], {
+        radius: 15,
+        weight: 2,
+        opacity: 0.55,
+        fillOpacity: 0.16,
+        color: '#2563eb',
+        fillColor: '#38bdf8',
+        className: 'route-line-main',
+        interactive: false
+      }).addTo(focusLineLayer);
+    }
+
+    function renderDirectRouteFallback(lat, lon, bus) {
+      if (!focusLineLayer) return;
+      focusLineLayer.clearLayers();
+      activeRouteTips = [];
+      selectedHaloMarker = null;
+      const targetCoords = getTargetStopCoords(bus);
+      L.polyline([[lat, lon], targetCoords], {
+        color: '#0f172a',
+        weight: 6.5,
+        opacity: 0.72,
+        lineCap: 'round',
+        className: 'route-line-casing',
+        interactive: false
+      }).addTo(focusLineLayer);
+      L.polyline([[lat, lon], targetCoords], {
+        color: '#38bdf8',
+        weight: 3.5,
+        opacity: 0.92,
+        lineCap: 'round',
+        className: 'route-line-main',
+        interactive: false
+      }).addTo(focusLineLayer);
+      drawBusHalo(lat, lon);
+      updateMapBottomStrip(bus, 'Direct line shown (road shape not cached for this trip)');
+    }
+
+    function renderRoadRoute(lat, lon, bus, data) {
+      if (!focusLineLayer) return;
+      focusLineLayer.clearLayers();
+      activeRouteTips = [];
+      selectedHaloMarker = null;
+
+      const pts = Array.isArray(data.points) ? data.points : [];
+      const stops = Array.isArray(data.stops) ? data.stops : [];
+      const linePts = pts.length >= 2 ? pts : stops.map(s => [s.lat, s.lon]);
+
+      if (linePts.length >= 2) {
+        L.polyline(linePts, {
+          color: '#0f172a',
+          weight: 7,
+          opacity: 0.80,
+          lineJoin: 'round',
+          lineCap: 'round',
+          className: 'route-line-casing',
+          interactive: false
+        }).addTo(focusLineLayer);
+        L.polyline(linePts, {
+          color: '#38bdf8',
+          weight: 4,
+          opacity: 0.95,
+          lineJoin: 'round',
+          lineCap: 'round',
+          className: 'route-line-main',
+          interactive: false
+        }).addTo(focusLineLayer);
+      }
+
+      drawBusHalo(lat, lon);
+
+      const targetIdx = findTargetStopIdx(stops, bus);
+      const nearest = findNearestStopIdx(stops, lat, lon);
+      const hasProgress = nearest.idx >= 0 && nearest.dist <= 2500;
+      const delayMins = bus && bus.status !== 'CANCELED' ? Math.round(Number(bus.delay_mins || 0)) : 0;
+      const isLight = document.documentElement.classList.contains('light-mode');
+
+      stops.forEach((st, i) => {
+        const isTarget = i === targetIdx;
+        const isEnd = i === 0 || i === stops.length - 1;
+        const isPassed = hasProgress && !isTarget && i < nearest.idx;
+
+        const schedTxt = formatMinHHMM(st.sched_min);
+        const etaTxt = formatMinHHMM(st.sched_min + delayMins);
+        const showLive = delayMins >= 2 && bus.status !== 'CANCELED' && !isPassed;
+        const displayTime = showLive ? etaTxt : schedTxt;
+
+        const dotColor = isTarget
+          ? '#0284c7'
+          : (isPassed ? '#64748b' : getBusColor(bus));
+        const dotBorder = '#ffffff';
+
+        const dot = L.circleMarker([st.lat, st.lon], {
+          radius: isTarget ? 7 : (isEnd ? 5 : 4.2),
+          weight: isTarget ? 2.5 : 1.5,
+          color: dotBorder,
+          fillColor: dotColor,
+          fillOpacity: isPassed ? 0.8 : 0.98
+        }).addTo(focusLineLayer);
+
+        const stateLabel = isTarget ? 'Your Maynooth stop' : (isPassed ? 'Passed (est.)' : 'Upcoming stop');
+        const delayNote = showLive ? ` (+${delayMins}m, sched ${schedTxt})` : '';
+        dot.bindPopup(
+          `<strong>${escHtml(st.name)}</strong><br>` +
+          `<span style="font-size:0.78rem">Stop ${i + 1} of ${stops.length} • ${stateLabel}</span><br>` +
+          `<strong>${showLive ? 'Est. ' + etaTxt : 'Sched ' + schedTxt}</strong>${escHtml(delayNote)}`
+        );
+
+        const tipLabel = isTarget ? `${escHtml(st.name)} • ${displayTime}` : displayTime;
+        const tipCls = 'route-stop-tip' + (isTarget ? ' is-target' : (isPassed ? ' is-passed' : ''));
+        const tip = L.tooltip({
+          permanent: true,
+          direction: 'right',
+          offset: [8, 0],
+          className: tipCls
+        }).setContent(tipLabel);
+        dot.bindTooltip(tip);
+        activeRouteTips.push({
+          tip,
+          lat: st.lat,
+          lon: st.lon,
+          priority: isTarget ? 3 : (isEnd ? 2 : 1),
+          w: isTarget ? Math.min(180, tipLabel.length * 6.5 + 16) : 44,
+          h: isTarget ? 22 : 18
+        });
+      });
+
+      if (bus && bus.trip_id && busMarkersById && busMarkersById[bus.trip_id]) {
+        try {
+          busMarkersById[bus.trip_id].setIcon(buildBusDivIcon(bus, lat, lon, getBusColor(bus)));
+        } catch (e) {}
+      }
+      setTimeout(updateRouteTipVisibility, 0);
+      const delayTag = delayMins >= 2 ? ` • ETAs adjusted +${delayMins}m` : '';
+      updateMapBottomStrip(bus, `Road route • ${stops.length} stops${delayTag} • Tap any dot for details`);
     }
 
     function drawBusSightline(lat, lon, bus) {
       if (!focusLineLayer) return;
       focusLineLayer.clearLayers();
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
-      const targetCoords = getTargetStopCoords(bus);
-      L.polyline([[lat, lon], targetCoords], {
-        color: '#38bdf8',
-        weight: 2.5,
-        opacity: 0.85,
-        dashArray: '5, 6'
-      }).addTo(focusLineLayer);
+      activeRouteTips = [];
+      selectedHaloMarker = null;
+      if (!Number.isFinite(lat) || !Number.isFinite(lon) || !bus) return;
+
+      const tripId = bus.trip_id;
+      selectedTripId = tripId;
+      selectedRouteNote = 'Loading road route...';
+
+      Object.entries(busMarkersById || {}).forEach(([tid, m]) => {
+        try { m.setZIndexOffset(tid === tripId ? 600 : 0); } catch (e) {}
+      });
+
+      const seq = ++routeFetchSeq;
+      if (tripId && Object.prototype.hasOwnProperty.call(tripRouteCache, tripId)) {
+        const cached = tripRouteCache[tripId];
+        if (cached && cached.found) {
+          renderRoadRoute(lat, lon, bus, cached);
+        } else {
+          renderDirectRouteFallback(lat, lon, bus);
+        }
+        return;
+      }
+
+      drawBusHalo(lat, lon);
+      if (!tripId) {
+        renderDirectRouteFallback(lat, lon, bus);
+        return;
+      }
+
+      fetch('/api/trip-route/' + encodeURIComponent(tripId))
+        .then(r => (r.ok ? r.json() : { found: false }))
+        .then(data => {
+          tripRouteCache[tripId] = data || { found: false };
+          if (seq !== routeFetchSeq || selectedTripId !== tripId) return;
+          const liveBus = lastRenderedBuses.find(x => x.trip_id === tripId) || bus;
+          const cLat = Number(liveBus.bus_lat);
+          const cLon = Number(liveBus.bus_lon);
+          const hasLive = Number.isFinite(cLat) && Number.isFinite(cLon) && (cLat !== 0 || cLon !== 0);
+          const uLat = hasLive ? cLat : lat;
+          const uLon = hasLive ? cLon : lon;
+          if (data && data.found) {
+            renderRoadRoute(uLat, uLon, liveBus, data);
+          } else {
+            renderDirectRouteFallback(uLat, uLon, liveBus);
+          }
+        })
+        .catch(() => {
+          if (seq !== routeFetchSeq || selectedTripId !== tripId) return;
+          const liveBus = lastRenderedBuses.find(x => x.trip_id === tripId) || bus;
+          const cLat = Number(liveBus.bus_lat);
+          const cLon = Number(liveBus.bus_lon);
+          const hasLive = Number.isFinite(cLat) && Number.isFinite(cLon) && (cLat !== 0 || cLon !== 0);
+          renderDirectRouteFallback(hasLive ? cLat : lat, hasLive ? cLon : lon, liveBus);
+        });
     }
 
     function focusBusOnMap(tripId, scrollToMap = false, fallbackLat = null, fallbackLon = null) {
@@ -3004,18 +4616,7 @@ function getVoted() {
       if (!mapVisible || !commuteMap || !stopLayer || !busLayer) return;
 
       stopLayer.clearLayers();
-      // Draw MU Campus -> Main St -> Station Bus -> Train Station connection corridor
-      L.polyline([
-        [53.3821, -6.5988],
-        [53.3819, -6.5901],
-        [53.3797, -6.5890],
-        [53.3780, -6.5906]
-      ], {
-        color: '#64748b',
-        weight: 3,
-        opacity: 0.65,
-        dashArray: '4, 6'
-      }).bindPopup('<strong>Maynooth Connection Corridor</strong><br>MU Campus to Train Station (~8 min walk)').addTo(stopLayer);
+      // Walking corridor line removed to keep the map uncluttered
 
       const entries = Object.entries(lastRenderedStops);
       if (entries.length > 0) {
@@ -3101,40 +4702,46 @@ function getVoted() {
       busLayer.clearLayers();
       busMarkersById = {};
 
+      if (selectedTripId) {
+        const selBus = lastRenderedBuses.find(x => x.trip_id === selectedTripId);
+        const sLat = selBus ? Number(selBus.bus_lat) : NaN;
+        const sLon = selBus ? Number(selBus.bus_lon) : NaN;
+        if (selBus && Number.isFinite(sLat) && Number.isFinite(sLon) && (sLat !== 0 || sLon !== 0)) {
+          drawBusHalo(sLat, sLon);
+          updateMapBottomStrip(selBus);
+        } else {
+          clearBusHalo();
+        }
+      }
+
       lastRenderedBuses.forEach(b => {
         const lat = Number(b.bus_lat);
         const lon = Number(b.bus_lon);
         if (!Number.isFinite(lat) || !Number.isFinite(lon) || (lat === 0 && lon === 0)) return;
 
-        let bg = '#22c55e';
+        const bg = getBusColor(b);
         const delayVal = Number(b.delay_mins || 0);
-        if (['CANCELED', 'SILENT_GHOST_RISK', 'CROWD_CONFIRMED_GHOST', 'STALE_GPS', 'STALLED_GHOST'].includes(b.status)) {
-          bg = '#ef4444';
-        } else if (b.status === 'HEAVY_DELAY' || delayVal >= 4 || (b.gps_eta_mins !== null && b.gps_eta_mins >= b.mins_away + 5)) {
-          bg = '#f59e0b';
-        }
-
-        const icon = L.divIcon({
-          className: '',
-          html: `<div class="bus-pin" style="background:${bg}">${b.route}</div>`,
-          iconSize: [44, 22],
-          iconAnchor: [22, 11]
-        });
+        const icon = buildBusDivIcon(b, lat, lon, bg);
 
         const etaShort = b.status === 'CANCELED'
           ? 'Canceled'
           : (b.mins_away <= 0 ? `Due at ${b.stop_name}` : `Arrives ${b.stop_name} in ${b.mins_away}m`);
         const delayShort = delayVal >= 2 ? ` (+${Math.round(delayVal)}m)` : '';
 
+        const shDist = (b.bus_shape_dist_km !== null && b.bus_shape_dist_km !== undefined) ? Number(b.bus_shape_dist_km) : null;
+        const offRouteHtml = (shDist !== null && Number.isFinite(shDist) && shDist >= 1.5)
+          ? `<div class="popup-offroute">${b.trip_started ? 'Off route / diversion' : 'Pre-trip GPS (not started)'} • ${shDist.toFixed(1)} km from line</div>`
+          : '';
         const popupHtml = `
           <div>
             <strong>${b.route}</strong> • ${b.headsign || 'Maynooth'}<br>
             <span style="color:#93c5fd;font-weight:600">${etaShort}${delayShort}</span>
+            ${offRouteHtml}
           </div>
         `;
 
-        const marker = L.marker([lat, lon], { icon })
-          .bindPopup(popupHtml, { maxWidth: 195, closeButton: true })
+        const marker = L.marker([lat, lon], { icon, zIndexOffset: selectedTripId === b.trip_id ? 600 : 0 })
+          .bindPopup(popupHtml, { maxWidth: 195, closeButton: true, className: 'bus-info-popup' })
           .on('click', () => {
             document.querySelectorAll('.bus-card.card-highlight').forEach(c => c.classList.remove('card-highlight'));
             const card = document.getElementById('card-' + b.trip_id);
@@ -3169,9 +4776,34 @@ def api_live():
 _VOTE_GIST_LOCK = threading.Lock()
 
 
+_CROWD_SYNC_STATE = {"pending": False, "active": False, "last_ts": 0.0}
+_CROWD_SYNC_DEBOUNCE_SECS = 15.0
+_CROWD_SYNC_MIN_INTERVAL_SECS = 60.0
+
+
 def _trigger_immediate_gist_sync():
     with _VOTE_GIST_LOCK:
-        sync_to_gist(force=True)
+        _CROWD_SYNC_STATE["pending"] = True
+        if _CROWD_SYNC_STATE["active"]:
+            return
+        _CROWD_SYNC_STATE["active"] = True
+
+    try:
+        while True:
+            with _VOTE_GIST_LOCK:
+                if not _CROWD_SYNC_STATE["pending"]:
+                    return
+                since_last = time.time() - _CROWD_SYNC_STATE["last_ts"]
+                wait_secs = max(_CROWD_SYNC_DEBOUNCE_SECS, _CROWD_SYNC_MIN_INTERVAL_SECS - since_last)
+            time.sleep(wait_secs)
+            with _VOTE_GIST_LOCK:
+                _CROWD_SYNC_STATE["pending"] = False
+            sync_to_gist(force=True, only_files=["crowd_reports.csv"])
+            with _VOTE_GIST_LOCK:
+                _CROWD_SYNC_STATE["last_ts"] = time.time()
+    finally:
+        with _VOTE_GIST_LOCK:
+            _CROWD_SYNC_STATE["active"] = False
 
 
 @app.route("/api/verify", methods=["POST"])
@@ -3179,9 +4811,9 @@ def api_verify():
     data = request.get_json(force=True)
     verdict = str(data.get("verdict", "")).upper().strip()
     prev_verdict = str(data.get("prev_verdict", "")).upper().strip()
-    if prev_verdict not in ("ARRIVED", "GHOST"):
+    if prev_verdict not in ("ARRIVED", "GHOST", "FULL"):
         prev_verdict = ""
-    if verdict not in ("ARRIVED", "GHOST", "UNDO"):
+    if verdict not in ("ARRIVED", "GHOST", "FULL", "UNDO"):
         return jsonify({"error": "Invalid verdict"}), 400
     if verdict == "UNDO" and not prev_verdict:
         return jsonify({"error": "Nothing to undo"}), 400
@@ -3203,10 +4835,22 @@ def api_verify():
     delta = 0
 
     with CACHE_LOCK:
-        tally = CROWD_TALLY.setdefault(key, {"ARRIVED": 0, "GHOST": 0})
+        tally = CROWD_TALLY.setdefault(key, {"ARRIVED": 0, "GHOST": 0, "FULL": 0})
+        now_epoch = now.timestamp()
+        cutoff_epoch = now_epoch - _FULL_EXPIRY_SECS
+        if key in CROWD_FULL_TIMES:
+            kept_times = [t for t in CROWD_FULL_TIMES[key] if t >= cutoff_epoch]
+            if kept_times:
+                CROWD_FULL_TIMES[key] = kept_times
+            else:
+                CROWD_FULL_TIMES.pop(key, None)
         if verdict == "UNDO":
             if tally[prev_verdict] > 0:
                 tally[prev_verdict] -= 1
+                if prev_verdict == "FULL" and CROWD_FULL_TIMES.get(key):
+                    CROWD_FULL_TIMES[key].pop()
+                    if not CROWD_FULL_TIMES[key]:
+                        CROWD_FULL_TIMES.pop(key, None)
                 delta = -1
                 rows_to_log.append({
                     "logged_at": ts,
@@ -3220,6 +4864,10 @@ def api_verify():
         else:
             if prev_verdict and prev_verdict != verdict and tally[prev_verdict] > 0:
                 tally[prev_verdict] -= 1
+                if prev_verdict == "FULL" and CROWD_FULL_TIMES.get(key):
+                    CROWD_FULL_TIMES[key].pop()
+                    if not CROWD_FULL_TIMES[key]:
+                        CROWD_FULL_TIMES.pop(key, None)
                 delta -= 1
                 rows_to_log.append({
                     "logged_at": ts,
@@ -3231,6 +4879,8 @@ def api_verify():
                     "verdict": f"UNDO_{prev_verdict}",
                 })
             tally[verdict] += 1
+            if verdict == "FULL":
+                CROWD_FULL_TIMES.setdefault(key, []).append(now_epoch)
             delta += 1
             rows_to_log.append({
                 "logged_at": ts,
@@ -3241,7 +4891,7 @@ def api_verify():
                 "api_status": api_status,
                 "verdict": verdict,
             })
-        tally_copy = dict(tally)
+        tally_copy = _crowd_tally_snapshot(key, now_epoch)
 
     for row in rows_to_log:
         append_csv_safe(CROWD_CSV, headers, row)
@@ -3283,6 +4933,173 @@ def api_health():
 def api_refresh_gtfs():
     force = request.args.get("force", "0") == "1"
     return jsonify(maybe_refresh_gtfs(force=force))
+
+
+SHAPES_FILE = Path("data/maynooth_shapes.json")
+_SHAPES_LOCK = threading.Lock()
+_SHAPES_CACHE = {"mtime": None, "data": None}
+
+
+def _load_shapes_data() -> dict | None:
+    if not SHAPES_FILE.exists():
+        return None
+    mtime = SHAPES_FILE.stat().st_mtime
+    with _SHAPES_LOCK:
+        if _SHAPES_CACHE["data"] is not None and _SHAPES_CACHE["mtime"] == mtime:
+            return _SHAPES_CACHE["data"]
+        with SHAPES_FILE.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        _SHAPES_CACHE["data"] = data
+        _SHAPES_CACHE["mtime"] = mtime
+        return data
+
+
+import math
+
+
+def _compute_shape_bearing(trip_id: str, lat: float, lon: float):
+    if not trip_id:
+        return None
+    data = _load_shapes_data()
+    if not data:
+        return None
+    entry = data.get("trips", {}).get(trip_id)
+    if not entry:
+        return None
+    sh_id, pat_idx = entry[0], entry[1]
+    pts = data.get("shapes", {}).get(sh_id, []) if sh_id else []
+    if len(pts) < 2:
+        patterns = data.get("patterns", [])
+        stops_map = data.get("stops", {})
+        if 0 <= pat_idx < len(patterns):
+            pts = [[stops_map[sid][1], stops_map[sid][2]] for sid in patterns[pat_idx] if sid in stops_map]
+    if len(pts) < 2:
+        return None
+    cos_lat = math.cos(math.radians(lat))
+    px, py = lon * cos_lat, lat
+    best_dist_sq = float("inf")
+    best_idx = -1
+    for i in range(len(pts) - 1):
+        ax, ay = pts[i][1] * cos_lat, pts[i][0]
+        bx, by = pts[i + 1][1] * cos_lat, pts[i + 1][0]
+        dx, dy = bx - ax, by - ay
+        len_sq = dx * dx + dy * dy
+        if len_sq > 0.0:
+            t = ((px - ax) * dx + (py - ay) * dy) / len_sq
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+        else:
+            t = 0.0
+        cx, cy = ax + t * dx, ay + t * dy
+        d_sq = (px - cx) ** 2 + (py - cy) ** 2
+        if d_sq < best_dist_sq:
+            best_dist_sq = d_sq
+            best_idx = i
+    if best_idx < 0 or best_dist_sq > (0.005 ** 2):
+        return None
+    for j in range(best_idx, len(pts) - 1):
+        dx = (pts[j + 1][1] - pts[j][1]) * cos_lat
+        dy = pts[j + 1][0] - pts[j][0]
+        if (dx * dx + dy * dy) >= (0.00012 ** 2):
+            return round((math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0, 1)
+    dx = (pts[best_idx + 1][1] - pts[best_idx][1]) * cos_lat
+    dy = pts[best_idx + 1][0] - pts[best_idx][0]
+    if dx == 0.0 and dy == 0.0:
+        return None
+    return round((math.degrees(math.atan2(dx, dy)) + 360.0) % 360.0, 1)
+
+
+def _compute_shape_dist_km(trip_id: str, coords):
+    if not trip_id or not coords:
+        return None
+    data = _load_shapes_data()
+    if not data:
+        return None
+    entry = data.get("trips", {}).get(trip_id)
+    if not entry:
+        return None
+    sh_id, pat_idx = entry[0], entry[1]
+    pts = data.get("shapes", {}).get(sh_id, []) if sh_id else []
+    if len(pts) < 2:
+        patterns = data.get("patterns", [])
+        stops_map = data.get("stops", {})
+        if 0 <= pat_idx < len(patterns):
+            pts = [[stops_map[sid][1], stops_map[sid][2]] for sid in patterns[pat_idx] if sid in stops_map]
+    if len(pts) < 2:
+        return None
+    lat, lon = float(coords[0]), float(coords[1])
+    cos_lat = math.cos(math.radians(lat))
+    sx = 111.320 * cos_lat
+    sy = 111.132
+    px, py = lon * sx, lat * sy
+    best_sq = float("inf")
+    for i in range(len(pts) - 1):
+        ax, ay = pts[i][1] * sx, pts[i][0] * sy
+        bx, by = pts[i + 1][1] * sx, pts[i + 1][0] * sy
+        dx, dy = bx - ax, by - ay
+        len_sq = dx * dx + dy * dy
+        if len_sq > 0.0:
+            t = ((px - ax) * dx + (py - ay) * dy) / len_sq
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+        else:
+            t = 0.0
+        cx, cy = ax + t * dx, ay + t * dy
+        d_sq = (px - cx) ** 2 + (py - cy) ** 2
+        if d_sq < best_sq:
+            best_sq = d_sq
+    return round(math.sqrt(best_sq), 1)
+
+
+def _resolve_bus_bearing(trip_id: str, coords, raw_bearing):
+    if coords:
+        sh_deg = _compute_shape_bearing(trip_id, coords[0], coords[1])
+        if sh_deg is not None:
+            return sh_deg
+    if raw_bearing is not None:
+        try:
+            b_val = float(raw_bearing)
+            if 0.0 < b_val <= 360.0:
+                return round(b_val, 1)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+@app.route("/api/trip-route/<trip_id>")
+def api_trip_route(trip_id: str):
+    data = _load_shapes_data()
+    if not data:
+        return jsonify({"found": False, "trip_id": trip_id, "reason": "shapes_unavailable"})
+    entry = data.get("trips", {}).get(trip_id)
+    if not entry:
+        return jsonify({"found": False, "trip_id": trip_id, "reason": "trip_not_found"})
+    sh_id, pat_idx, base_min, deltas = entry
+    points = data.get("shapes", {}).get(sh_id, []) if sh_id else []
+    patterns = data.get("patterns", [])
+    stop_ids = patterns[pat_idx] if 0 <= pat_idx < len(patterns) else []
+    stops_map = data.get("stops", {})
+    stops_out = []
+    cur_min = int(base_min)
+    for i, sid in enumerate(stop_ids):
+        if i > 0 and (i - 1) < len(deltas):
+            cur_min += int(deltas[i - 1])
+        info = stops_map.get(sid)
+        if not info:
+            continue
+        stops_out.append({
+            "stop_id": sid,
+            "name": info[0],
+            "lat": info[1],
+            "lon": info[2],
+            "sched_min": cur_min,
+        })
+    resp = jsonify({
+        "found": True,
+        "trip_id": trip_id,
+        "points": points,
+        "stops": stops_out,
+    })
+    resp.headers["Cache-Control"] = "public, max-age=300"
+    return resp
 
 
 @app.route("/api/export/<filename>")
