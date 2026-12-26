@@ -111,7 +111,8 @@ LAST_GIST_SYNC = 0.0
 BOOT_TIME = datetime.now(TZ)
 CROWD_TALLY: dict[str, dict[str, int]] = {}
 CROWD_FULL_TIMES: dict[str, list[float]] = {}
-_FULL_EXPIRY_SECS = 900.0
+CROWD_ARRIVED_TIMES: dict[str, list[float]] = {}
+_FULL_EXPIRY_SECS = 480.0
 
 
 def _crowd_tally_snapshot(key: str, now_ts: float | None = None) -> dict:
@@ -119,14 +120,20 @@ def _crowd_tally_snapshot(key: str, now_ts: float | None = None) -> dict:
         now_ts = time.time()
     base = CROWD_TALLY.get(key, {"ARRIVED": 0, "GHOST": 0, "FULL": 0})
     cutoff = now_ts - _FULL_EXPIRY_SECS
-    active_times = [t for t in list(CROWD_FULL_TIMES.get(key, ())) if t >= cutoff]
-    exp_ts = max(active_times) + _FULL_EXPIRY_SECS if active_times else 0.0
+    active_full = [t for t in list(CROWD_FULL_TIMES.get(key, ())) if t >= cutoff]
+    active_arr = [t for t in list(CROWD_ARRIVED_TIMES.get(key, ())) if t >= cutoff]
+    full_last = max(active_full) if active_full else 0.0
+    arr_last = max(active_arr) if active_arr else 0.0
+    exp_ts = full_last + _FULL_EXPIRY_SECS if active_full else 0.0
     return {
         "ARRIVED": int(base.get("ARRIVED", 0)),
         "GHOST": int(base.get("GHOST", 0)),
         "FULL": int(base.get("FULL", 0)),
-        "FULL_ACTIVE": len(active_times),
+        "FULL_ACTIVE": len(active_full),
         "FULL_EXPIRES_AT": int(exp_ts * 1000) if exp_ts else 0,
+        "FULL_LAST_AT": int(full_last * 1000) if full_last else 0,
+        "ARRIVED_ACTIVE": len(active_arr),
+        "ARRIVED_LAST_AT": int(arr_last * 1000) if arr_last else 0,
     }
 SEEN_EVENTS: set[tuple[str, str, str]] = set()
 SEEN_TRANSFERS: set[tuple[str, str, str]] = set()
@@ -315,23 +322,28 @@ def sync_to_gist(force: bool = False, only_files: list[str] | None = None):
 
 def load_initial_state():
     if CROWD_CSV.exists():
-        with CROWD_CSV.open("r", encoding="utf-8", newline="") as f:
+        with CROWD_CSV.open("r", encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
                 key = f"{row.get('service_date', '')}|{row.get('trip_id', '')}"
                 CROWD_TALLY.setdefault(key, {"ARRIVED": 0, "GHOST": 0, "FULL": 0})
                 verdict = row.get("verdict", "")
                 if verdict in CROWD_TALLY[key]:
                     CROWD_TALLY[key][verdict] += 1
-                    if verdict == "FULL":
+                    if verdict in ("FULL", "ARRIVED"):
                         raw_ts = (row.get("logged_at") or "").strip()
                         if raw_ts:
                             try:
                                 dt_ts = datetime.strptime(raw_ts[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
-                                CROWD_FULL_TIMES.setdefault(key, []).append(dt_ts.timestamp())
+                                target_map = CROWD_FULL_TIMES if verdict == "FULL" else CROWD_ARRIVED_TIMES
+                                target_map.setdefault(key, []).append(dt_ts.timestamp())
                             except Exception:
                                 pass
                 elif verdict == "UNDO_ARRIVED":
                     CROWD_TALLY[key]["ARRIVED"] = max(0, CROWD_TALLY[key]["ARRIVED"] - 1)
+                    if CROWD_ARRIVED_TIMES.get(key):
+                        CROWD_ARRIVED_TIMES[key].pop()
+                        if not CROWD_ARRIVED_TIMES[key]:
+                            CROWD_ARRIVED_TIMES.pop(key, None)
                 elif verdict == "UNDO_GHOST":
                     CROWD_TALLY[key]["GHOST"] = max(0, CROWD_TALLY[key]["GHOST"] - 1)
                 elif verdict == "UNDO_FULL":
@@ -341,12 +353,13 @@ def load_initial_state():
                         if not CROWD_FULL_TIMES[key]:
                             CROWD_FULL_TIMES.pop(key, None)
         _cutoff_boot = time.time() - _FULL_EXPIRY_SECS
-        for _fk in list(CROWD_FULL_TIMES.keys()):
-            _kept = [t for t in CROWD_FULL_TIMES[_fk] if t >= _cutoff_boot]
-            if _kept:
-                CROWD_FULL_TIMES[_fk] = _kept
-            else:
-                CROWD_FULL_TIMES.pop(_fk, None)
+        for _tmap in (CROWD_FULL_TIMES, CROWD_ARRIVED_TIMES):
+            for _fk in list(_tmap.keys()):
+                _kept = sorted(t for t in _tmap[_fk] if t >= _cutoff_boot)
+                if _kept:
+                    _tmap[_fk] = _kept
+                else:
+                    _tmap.pop(_fk, None)
 
     if EVENTS_CSV.exists():
         with EVENTS_CSV.open("r", encoding="utf-8", newline="") as f:
@@ -373,7 +386,7 @@ def load_initial_state():
             SEEN_DELAY_TRIPS.add((s_date, tid))
 
     if SUMMARY_CSV.exists():
-        with SUMMARY_CSV.open("r", encoding="utf-8", newline="") as f:
+        with SUMMARY_CSV.open("r", encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
                 s_key = (
                     row.get("service_date", ""),
@@ -476,28 +489,52 @@ def compute_phase2_analytics() -> dict:
         "clean_trips": 0,
         "ghost_rate_pct": 0.0,
         "otp_pct": 0.0,
+        "undated_transfer_risks": 0,
     }
+    daily_map = {}
+
+    def _day_bucket(sd_val: str) -> dict | None:
+        sd_s = (sd_val or "").strip()[:10]
+        if len(sd_s) != 10 or sd_s[4] != "-" or sd_s[7] != "-":
+            return None
+        b = daily_map.get(sd_s)
+        if b is None:
+            b = {
+                "ev": 0, "gh": 0, "dl": 0, "cl": 0,
+                "sg": 0, "oc": 0, "st": 0, "tr": 0,
+                "ct": 0, "cg": 0, "cf": 0, "ca": 0, "cu": 0,
+                "routes": {}, "ops": {},
+            }
+            daily_map[sd_s] = b
+        return b
 
     if EVENTS_CSV.exists():
-        with EVENTS_CSV.open("r", encoding="utf-8", newline="") as f:
+        with EVENTS_CSV.open("r", encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
                 rt = row.get("route", "Unknown")
                 op = (row.get("operator") or "").strip() or "Unlabeled (Legacy)"
                 at = row.get("alert_type", "")
+                db = _day_bucket(row.get("service_date", ""))
                 totals["total_events"] += 1
                 route_stats[rt]["total"] += 1
                 operator_stats[op]["total"] += 1
 
                 if at == "SILENT_GHOST_RISK":
                     totals["silent_ghosts"] += 1
+                    if db is not None:
+                        db["sg"] += 1
                     route_stats[rt]["ghosts"] += 1
                     operator_stats[op]["ghosts"] += 1
                 elif at == "OFFICIAL_CANCELED":
                     totals["official_canceled"] += 1
+                    if db is not None:
+                        db["oc"] += 1
                     route_stats[rt]["canceled"] += 1
                     operator_stats[op]["canceled"] += 1
                 elif at in ("STALLED_GHOST_RISK", "STALE_GPS_ZOMBIE"):
                     totals["stalled_ghosts"] += 1
+                    if db is not None:
+                        db["st"] += 1
                     route_stats[rt]["ghosts"] += 1
                     operator_stats[op]["ghosts"] += 1
                 elif at == "LATE_AVL_RECOVERY":
@@ -510,40 +547,70 @@ def compute_phase2_analytics() -> dict:
                     operator_stats[op]["delays"] += 1
 
     if TRANSFERS_CSV.exists():
-        with TRANSFERS_CSV.open("r", encoding="utf-8", newline="") as f:
-            for _ in csv.DictReader(f):
+        with TRANSFERS_CSV.open("r", encoding="utf-8-sig", newline="") as f:
+            for row in csv.DictReader(f):
                 totals["transfer_risks"] += 1
+                db = _day_bucket(row.get("logged_at", ""))
+                if db is not None:
+                    db["tr"] += 1
+                else:
+                    totals["undated_transfer_risks"] += 1
 
     if CROWD_CSV.exists():
-        with CROWD_CSV.open("r", encoding="utf-8", newline="") as f:
+        with CROWD_CSV.open("r", encoding="utf-8-sig", newline="") as f:
             for row in csv.DictReader(f):
                 verdict = row.get("verdict", "")
                 api_st = row.get("api_status", "")
                 is_gps_fault = api_st in ("SILENT_GHOST_RISK", "SCHEDULED", "STALLED_GHOST")
+                db = _day_bucket(row.get("service_date") or row.get("logged_at", ""))
                 if verdict == "GHOST":
                     totals["crowd_total"] += 1
                     totals["crowd_confirmed_ghosts"] += 1
+                    if db is not None:
+                        db["ct"] += 1
+                        db["cg"] += 1
                 elif verdict == "ARRIVED":
                     totals["crowd_total"] += 1
+                    if db is not None:
+                        db["ct"] += 1
                     if is_gps_fault:
                         totals["crowd_gps_faults"] += 1
+                        if db is not None:
+                            db["cf"] += 1
                     else:
                         totals["crowd_verified_arrived"] += 1
+                        if db is not None:
+                            db["ca"] += 1
                 elif verdict == "UNDO_GHOST":
                     totals["crowd_total"] = max(0, totals["crowd_total"] - 1)
                     totals["crowd_confirmed_ghosts"] = max(0, totals["crowd_confirmed_ghosts"] - 1)
+                    if db is not None:
+                        db["ct"] = max(0, db["ct"] - 1)
+                        db["cg"] = max(0, db["cg"] - 1)
                 elif verdict == "FULL":
                     totals["crowd_total"] += 1
                     totals["crowd_full_pass_ups"] += 1
+                    if db is not None:
+                        db["ct"] += 1
+                        db["cu"] += 1
                 elif verdict == "UNDO_ARRIVED":
                     totals["crowd_total"] = max(0, totals["crowd_total"] - 1)
+                    if db is not None:
+                        db["ct"] = max(0, db["ct"] - 1)
                     if is_gps_fault:
                         totals["crowd_gps_faults"] = max(0, totals["crowd_gps_faults"] - 1)
+                        if db is not None:
+                            db["cf"] = max(0, db["cf"] - 1)
                     else:
                         totals["crowd_verified_arrived"] = max(0, totals["crowd_verified_arrived"] - 1)
+                        if db is not None:
+                            db["ca"] = max(0, db["ca"] - 1)
                 elif verdict == "UNDO_FULL":
                     totals["crowd_total"] = max(0, totals["crowd_total"] - 1)
                     totals["crowd_full_pass_ups"] = max(0, totals["crowd_full_pass_ups"] - 1)
+                    if db is not None:
+                        db["ct"] = max(0, db["ct"] - 1)
+                        db["cu"] = max(0, db["cu"] - 1)
 
     # Preserve raw alert-row totals separately as diagnostics
     totals["raw_ghost_events"] = (
@@ -561,7 +628,7 @@ def compute_phase2_analytics() -> dict:
     summary_ghost_total = 0
     summary_delay_total = 0
 
-    for (_, rt, op), st in SUMMARY_STATE.items():
+    for (s_date, rt, op), st in SUMMARY_STATE.items():
         gh = int(st.get("ghost_or_cancel", 0))
         dl = int(st.get("heavy_delays", 0))
         ev = max(int(st.get("total_evaluated", 0)), gh + dl)
@@ -577,6 +644,21 @@ def compute_phase2_analytics() -> dict:
         op_eval_map[op] += ev
         op_ghost_map[op] += gh
         op_delay_map[op] += dl
+        db = _day_bucket(s_date)
+        if db is not None:
+            db["ev"] += ev
+            db["gh"] += gh
+            db["dl"] += dl
+            db["cl"] += cl
+            r_arr = db["routes"].setdefault(rt, [0, 0, 0, 0])
+            r_arr[0] += ev
+            r_arr[1] += gh
+            r_arr[2] += dl
+            r_arr[3] += cl
+            o_arr = db["ops"].setdefault(op, [0, 0, 0])
+            o_arr[0] += ev
+            o_arr[1] += gh
+            o_arr[2] += dl
 
     ranked_routes = []
     for rt, r_ev in route_eval_map.items():
@@ -623,6 +705,7 @@ def compute_phase2_analytics() -> dict:
         "routes": ranked_routes,
         "operators": ranked_operators,
         "route_map": dict(route_stats),
+        "daily": dict(sorted(daily_map.items())),
     }
 
 
@@ -650,14 +733,34 @@ def compute_kinematic_delay(
     if not bus_coords or s_lat is None or s_lon is None:
         return None, None, 0.0
 
-    dist_km = haversine_km(bus_coords[0], bus_coords[1], float(s_lat), float(s_lon))
-    gps_eta_mins = 0.0 if dist_km < 0.15 else max(1.0, dist_km * 3.0)
+    b_lat, b_lon = float(bus_coords[0]), float(bus_coords[1])
+    s_lat_f, s_lon_f = float(s_lat), float(s_lon)
+    # Reject corrupted / Null Island (0, 0) GPS pings outside Ireland
+    if not (51.0 <= b_lat <= 55.6 and -11.0 <= b_lon <= -5.0):
+        return None, None, 0.0
+    if not (51.0 <= s_lat_f <= 55.6 and -11.0 <= s_lon_f <= -5.0):
+        return None, None, 0.0
+
+    dist_km = haversine_km(b_lat, b_lon, s_lat_f, s_lon_f)
+    if dist_km > 35.0:
+        # Beyond 35 km straight-line (e.g. Ballina/Mullingar intercity runs), skip kinematic delay heuristic
+        return round(dist_km, 2), None, 0.0
+
+    # Urban approach <= 15 km at ~20 km/h (3.0 min/km); beyond 15 km blend ~50 km/h (1.2 min/km)
+    if dist_km < 0.15:
+        gps_eta_mins = 0.0
+    elif dist_km <= 15.0:
+        gps_eta_mins = max(1.0, dist_km * 3.0)
+    else:
+        gps_eta_mins = 45.0 + (dist_km - 15.0) * 1.2
+
     sched_mins_left = (info["arr_dt"] - now).total_seconds() / 60.0
 
     if dist_km < 0.8 or not (-5.0 <= sched_mins_left <= 45.0):
         return round(dist_km, 2), round(gps_eta_mins, 1), 0.0
 
-    hidden_delay = max(0.0, round(gps_eta_mins - sched_mins_left, 1))
+    raw_hidden = max(0.0, round(gps_eta_mins - sched_mins_left, 1))
+    hidden_delay = raw_hidden if raw_hidden <= 120.0 else 0.0
     return round(dist_km, 2), round(gps_eta_mins, 1), hidden_delay
 
 
@@ -701,15 +804,15 @@ def build_bus_diagnostic(b: dict) -> str:
     if ta:
         buf = ta.get("buffer_mins", 1)
         dest = ta.get("train_dest", "Dublin")
-        return f"Bus delay leaves only {buf} min to walk to the station \u2014 you may miss the {dest} train."
+        return f"Bus delay leaves only {buf} min to walk to the station - you may miss the {dest} train."
     if status == "SILENT_GHOST_RISK":
-        return f"No live GPS signal {mso}+ min after start time \u2014 high chance this bus won't show."
+        return f"No live GPS signal {mso}+ min after start time - high chance this bus won't show."
     if status == "STALE_GPS":
-        return "Bus GPS hasn't moved in over 5 min \u2014 may be stuck or parked."
+        return "Bus GPS hasn't moved in over 5 min - may be stuck or parked."
     if status == "STALLED_GHOST":
-        return "App ETA is stuck (+45m late) \u2014 treat as a likely no-show."
+        return "App ETA is stuck (+45m late) - treat as a likely no-show."
     if status == "UNTRACKED_OPERATOR":
-        return "This route doesn't share live GPS \u2014 go by the timetable."
+        return "This route doesn't share live GPS - go by the timetable."
     if dist_km is not None and gps_eta is not None and gps_eta >= mins_away + 5:
         return f"Timetable says {mins_away} min, but live GPS shows it {dist_km} km away (~{gps_eta} min drive)."
     if status == "HEAVY_DELAY" or delay_mins >= 8:
@@ -723,9 +826,9 @@ def build_bus_diagnostic(b: dict) -> str:
         mso_raw = int(b.get("mins_since_origin", 0) or 0)
         delay_txt = f" (+{round(delay_mins, 1)} min on timetable)" if delay_mins > 0 else ""
         if mso_raw > 0:
-            return f"Past start time ({mso_raw} min ago) \u2014 no live GPS signal yet{delay_txt}; go by the timetable."
-        return f"Due to start now \u2014 no live GPS signal yet{delay_txt}; go by the timetable."
-    return "Scheduled bus \u2014 hasn't left its starting stop yet."
+            return f"Past start time ({mso_raw} min ago) - no live GPS signal yet{delay_txt}; go by the timetable."
+        return f"Due to start now - no live GPS signal yet{delay_txt}; go by the timetable."
+    return "Scheduled bus - hasn't left its starting stop yet."
 
 
 def parse_gtfs_time(service_date: datetime, time_str: str) -> datetime | None:
@@ -921,11 +1024,11 @@ def get_live_snapshot(force_refresh: bool = False) -> dict:
             CACHE["cooldown_until"] = time.time() + retry_after
             if CACHE["payload"]:
                 stale = dict(CACHE["payload"])
-                stale["warning"] = f"NTA rate limit (HTTP {status_code}) — paused for {retry_after}s"
+                stale["warning"] = f"NTA rate limit (HTTP {status_code}) - paused for {retry_after}s"
                 return stale
             return {
                 "updated_at": now.strftime("%H:%M:%S"),
-                "warning": f"NTA rate limit (HTTP {status_code}) — cooling down for {retry_after}s",
+                "warning": f"NTA rate limit (HTTP {status_code}) - cooling down for {retry_after}s",
                 "trains": [],
                 "buses": [],
                 "analytics": compute_phase2_analytics(),
@@ -1196,13 +1299,13 @@ def get_live_snapshot(force_refresh: bool = False) -> dict:
             elif not has_gps and tu_info is None:
                 if is_rt_tracked:
                     alert_type = "SILENT_GHOST_RISK"
-            elif delay_mins >= 10:
+            elif 10 <= delay_mins <= 180:
                 alert_type = "HEAVY_DELAY"
-            else:
+            elif delay_mins <= 180:
                 _, _, kin_delay_mins = compute_kinematic_delay(
                     info, tid, fb_key, now, live_gps_coords, live_gps_coords_fallback
                 )
-                if kin_delay_mins >= 10 and delay_mins < 5:
+                if 10 <= kin_delay_mins <= 120 and delay_mins < 5:
                     alert_type = "KINEMATIC_DELAY_HIDDEN"
                     delay_mins = kin_delay_mins
 
@@ -1590,17 +1693,17 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     .hero-banner.hero-safe {
       border-color: rgba(34, 197, 94, 0.35);
       border-left-color: var(--green);
-      background: linear-gradient(135deg, rgba(34, 197, 94, 0.14), rgba(15, 23, 42, 0.92));
+      background: var(--card);
     }
     .hero-banner.hero-warn {
       border-color: rgba(245, 158, 11, 0.40);
       border-left-color: var(--amber);
-      background: linear-gradient(135deg, rgba(245, 158, 11, 0.16), rgba(15, 23, 42, 0.92));
+      background: var(--card);
     }
     .hero-banner.hero-risk {
       border-color: rgba(239, 68, 68, 0.45);
       border-left-color: var(--red);
-      background: linear-gradient(135deg, rgba(239, 68, 68, 0.18), rgba(15, 23, 42, 0.92));
+      background: var(--card);
     }
     .hero-top {
       display: flex;
@@ -1656,7 +1759,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
       .train-card.train-primary {
       border-color: rgba(56, 189, 248, 0.55);
-      background: linear-gradient(135deg, rgba(56, 189, 248, 0.12), rgba(30, 41, 59, 0.95));
+      background: var(--card);
     }
     .train-card.train-secondary {
       opacity: 0.80;
@@ -1947,12 +2050,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
     .map-inline-link:hover { text-decoration: underline; }
     .verify-bar {
-      display: flex; align-items: center; justify-content: space-between;
-      gap: 10px; margin-top: 10px; padding-top: 9px;
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+      gap: 8px 10px; margin-top: 10px; padding-top: 9px;
       border-top: 1px solid rgba(148, 163, 184, 0.14);
     }
     .verify-label { font-size: 12px; color: var(--muted); }
-    .verify-pills { display: flex; gap: 6px; flex-shrink: 0; }
+    .verify-pills { display: flex; flex-wrap: wrap; gap: 6px; }
     .verify-pills .btn {
       width: auto !important; padding: 6px 11px !important;
       font-size: 12px !important; border-radius: 999px !important;
@@ -2933,6 +3036,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <div id="analyticsView" style="display:none;"></div>
 
+  <footer class="sub" style="margin:20px 0 8px;padding:12px 2px 4px;border-top:1px solid var(--border);text-align:center;line-height:1.5;">Unofficial student prototype • Powered by TFI GTFS-RT &amp; scheduled open data</footer>
+
   <div class="toast" id="toast" role="status" aria-live="polite">Report logged!</div>
 
   <script>
@@ -3152,7 +3257,7 @@ function getVoted() {
           const delta = (typeof out.delta === 'number') ? out.delta : (isUndo ? -1 : (prevVerdict ? 0 : 1));
           if (latestData) {
             if (!latestData.crowd_tallies) latestData.crowd_tallies = {};
-            latestData.crowd_tallies[vKey] = out.tally || { ARRIVED: 0, GHOST: 0, FULL: 0, FULL_ACTIVE: 0, FULL_EXPIRES_AT: 0 };
+            latestData.crowd_tallies[vKey] = out.tally || { ARRIVED: 0, GHOST: 0, FULL: 0, FULL_ACTIVE: 0, FULL_EXPIRES_AT: 0, FULL_LAST_AT: 0, ARRIVED_ACTIVE: 0, ARRIVED_LAST_AT: 0 };
             if (latestData.buses) {
               latestData.buses.forEach(b => {
                 if (b.trip_id === tripId && b.service_date === serviceDate) {
@@ -3180,7 +3285,7 @@ function getVoted() {
               toastMsg = verdict === 'ARRIVED' ? `${verb}: Train Departed` : `${verb}: Train Delayed / Canceled`;
             } else {
               if (verdict === 'ARRIVED') toastMsg = `${verb}: Bus Arrived`;
-              else if (verdict === 'FULL') toastMsg = `${verb}: Full / Drove Past (15m alert)`;
+              else if (verdict === 'FULL') toastMsg = `${verb}: Left behind / drove past (8m note)`;
               else toastMsg = `${verb}: Ghost Bus`;
             }
           }
@@ -3268,22 +3373,199 @@ function getVoted() {
       return '';
     }
 
+    let analyticsRange = 'all';
+
+    function setAnalyticsRange(rangeId) {
+      analyticsRange = rangeId || 'all';
+      if (typeof latestData !== 'undefined' && latestData && latestData.analytics) {
+        renderAnalytics();
+      }
+    }
+
+    function shiftIsoDate(isoDate, deltaDays) {
+      const parts = String(isoDate || '').split('-').map(Number);
+      if (parts.length !== 3 || parts.some(n => !Number.isFinite(n))) return '';
+      const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + deltaDays));
+      return dt.toISOString().slice(0, 10);
+    }
+
+    function buildAnalyticsView(a, rangeId) {
+      const baseT = a.totals || {};
+      const daily = a.daily || null;
+      const allDates = daily ? Object.keys(daily).sort() : [];
+      const evalDates = allDates.filter(d => Number((daily[d] && daily[d].ev) || 0) > 0);
+      const anchorDate = evalDates.length ? evalDates[evalDates.length - 1] : (allDates.length ? allDates[allDates.length - 1] : '');
+
+      const hasDaily = Boolean(daily && allDates.length && rangeId && rangeId !== 'all' && anchorDate);
+      if (!hasDaily) {
+        const sg = Number(baseT.silent_ghosts || 0);
+        const st = Number(baseT.stalled_ghosts || 0);
+        const oc = Number(baseT.official_canceled || 0);
+        const rawG = sg + st + oc;
+        const tripG = (typeof baseT.ghost_or_cancel === 'number') ? Number(baseT.ghost_or_cancel) : rawG;
+        const ev = Number(baseT.total_evaluated || 0);
+        const gPct = (typeof baseT.ghost_rate_pct === 'number')
+          ? baseT.ghost_rate_pct.toFixed(1)
+          : (ev ? ((tripG / ev) * 100).toFixed(1) : '0.0');
+        const rangeLabel = evalDates.length
+          ? `${evalDates[0]} to ${evalDates[evalDates.length - 1]} (${evalDates.length} active ${evalDates.length === 1 ? 'day' : 'days'})`
+          : '';
+        return {
+          t: baseT,
+          routes: a.routes || [],
+          operators: a.operators || [],
+          silentGhosts: sg,
+          stalledGhosts: st,
+          officialCanceled: oc,
+          rawGhostEvents: rawG,
+          tripGhosts: tripG,
+          ghostRatePct: gPct,
+          transferVal: String(baseT.transfer_risks || 0),
+          transferLbl: 'Tight / Missed Train Transfers',
+          rangeLabel,
+          undatedNote: '',
+          hasDaily: Boolean(daily && allDates.length),
+        };
+      }
+
+      let startDate = evalDates[0] || allDates[0];
+      if (rangeId === '7d') startDate = shiftIsoDate(anchorDate, -6);
+      else if (rangeId === '14d') startDate = shiftIsoDate(anchorDate, -13);
+      else if (rangeId === 'month') startDate = `${anchorDate.slice(0, 7)}-01`;
+
+      const picked = allDates.filter(d => d >= startDate && d <= anchorDate);
+      let ev = 0, gh = 0, dl = 0, cl = 0, sg = 0, oc = 0, st = 0, tr = 0;
+      let ct = 0, cg = 0, cf = 0, ca = 0, cu = 0;
+      let activeDays = 0;
+      const rMap = {};
+      const oMap = {};
+
+      picked.forEach(d => {
+        const b = daily[d] || {};
+        const dEv = Number(b.ev || 0);
+        if (dEv > 0) activeDays += 1;
+        ev += dEv;
+        gh += Number(b.gh || 0);
+        dl += Number(b.dl || 0);
+        cl += Number(b.cl || 0);
+        sg += Number(b.sg || 0);
+        oc += Number(b.oc || 0);
+        st += Number(b.st || 0);
+        tr += Number(b.tr || 0);
+        ct += Number(b.ct || 0);
+        cg += Number(b.cg || 0);
+        cf += Number(b.cf || 0);
+        ca += Number(b.ca || 0);
+        cu += Number(b.cu || 0);
+
+        Object.entries(b.routes || {}).forEach(([rt, arr]) => {
+          if (!rMap[rt]) rMap[rt] = [0, 0, 0, 0];
+          rMap[rt][0] += Number(arr[0] || 0);
+          rMap[rt][1] += Number(arr[1] || 0);
+          rMap[rt][2] += Number(arr[2] || 0);
+          rMap[rt][3] += Number(arr[3] || 0);
+        });
+        Object.entries(b.ops || {}).forEach(([op, arr]) => {
+          if (!oMap[op]) oMap[op] = [0, 0, 0];
+          oMap[op][0] += Number(arr[0] || 0);
+          oMap[op][1] += Number(arr[1] || 0);
+          oMap[op][2] += Number(arr[2] || 0);
+        });
+      });
+
+      const routes = Object.entries(rMap)
+        .filter(([, arr]) => arr[0] > 0)
+        .map(([rt, arr]) => ({
+          route: rt,
+          evaluated: arr[0],
+          total: arr[0],
+          ghosts: arr[1],
+          delays: arr[2],
+          ghost_rate_pct: Number(((arr[1] / arr[0]) * 100).toFixed(1)),
+          otp_pct: Number(((arr[3] / arr[0]) * 100).toFixed(1)),
+        }))
+        .sort((x, y) => y.evaluated - x.evaluated);
+
+      const operators = Object.entries(oMap)
+        .filter(([, arr]) => arr[0] > 0)
+        .map(([op, arr]) => ({
+          operator: op,
+          total: arr[0],
+          ghosts: arr[1],
+          delays: arr[2],
+        }))
+        .sort((x, y) => y.total - x.total);
+
+      const gPct = ev > 0 ? ((gh / ev) * 100).toFixed(1) : '0.0';
+      const otpPct = ev > 0 ? Number(((cl / ev) * 100).toFixed(1)) : 0.0;
+      const undated = Number(baseT.undated_transfer_risks || 0);
+      const transferVal = (tr === 0 && undated > 0) ? '-' : String(tr);
+      const transferLbl = (tr === 0 && undated > 0)
+        ? 'Tight / Missed Transfers (older rows undated)'
+        : (undated > 0 ? 'Tight / Missed Transfers (dated rows)' : 'Tight / Missed Train Transfers');
+      const rangeLabel = `${startDate} to ${anchorDate} (${activeDays} active ${activeDays === 1 ? 'day' : 'days'})`;
+      const undatedNote = undated > 0
+        ? ` Note: ${undated} older transfer rows have no timestamp (All time only).`
+        : '';
+
+      return {
+        t: {
+          total_evaluated: ev,
+          clean_trips: cl,
+          ghost_or_cancel: gh,
+          heavy_delays: dl,
+          otp_pct: otpPct,
+          ghost_rate_pct: Number(gPct),
+          crowd_total: ct,
+          crowd_confirmed_ghosts: cg,
+          crowd_gps_faults: cf,
+          crowd_verified_arrived: ca,
+          crowd_full_pass_ups: cu,
+        },
+        routes,
+        operators,
+        silentGhosts: sg,
+        stalledGhosts: st,
+        officialCanceled: oc,
+        rawGhostEvents: sg + oc + st,
+        tripGhosts: gh,
+        ghostRatePct: gPct,
+        transferVal,
+        transferLbl,
+        rangeLabel,
+        undatedNote,
+        hasDaily: true,
+      };
+    }
+
     function renderAnalytics() {
       const a = latestData.analytics;
-      const t = a.totals;
-      const silentGhosts = Number(t.silent_ghosts || 0);
-      const stalledGhosts = Number(t.stalled_ghosts || 0);
-      const officialCanceled = Number(t.official_canceled || 0);
-      const rawGhostEvents = silentGhosts + stalledGhosts + officialCanceled;
-      const tripGhosts = (typeof t.ghost_or_cancel === 'number') ? Number(t.ghost_or_cancel) : rawGhostEvents;
-      const ghostRatePct = (typeof t.ghost_rate_pct === 'number')
-        ? t.ghost_rate_pct.toFixed(1)
-        : (t.total_evaluated ? ((tripGhosts / Math.max(1, Number(t.total_evaluated))) * 100).toFixed(1) : '0.0');
+      const view = buildAnalyticsView(a, analyticsRange);
+      const t = view.t;
+      const silentGhosts = view.silentGhosts;
+      const stalledGhosts = view.stalledGhosts;
+      const officialCanceled = view.officialCanceled;
+      const rawGhostEvents = view.rawGhostEvents;
+      const tripGhosts = view.tripGhosts;
+      const ghostRatePct = view.ghostRatePct;
       const ghostWord = Number(t.crowd_confirmed_ghosts || 0) === 1 ? 'Ghost' : 'Ghosts';
       const faultWord = Number(t.crowd_gps_faults || 0) === 1 ? 'GPS Fault' : 'GPS Faults';
       const fullReports = Number(t.crowd_full_pass_ups || 0);
-      const kinematicRaw = Number(t.kinematic_delays || 0);
-      const busRoutesOnly = (a.routes || []).filter(r => String(r.route || '').toLowerCase() !== 'rail');
+      const rangeOpts = [
+        { id: 'all', label: 'All time' },
+        { id: '7d', label: 'Last 7 days' },
+        { id: '14d', label: 'Last 14 days' },
+        { id: 'month', label: 'This month' },
+      ];
+      const rangeBarHtml = view.hasDaily ? `
+        <div class="pill-bar" style="margin:6px 0 10px;align-items:center;flex-wrap:wrap">
+          ${rangeOpts.map(opt => {
+            const active = analyticsRange === opt.id;
+            return `<button type="button" class="pill${active ? ' active' : ''}" aria-pressed="${active}" onclick="setAnalyticsRange('${opt.id}')">${opt.label}</button>`;
+          }).join('')}
+          ${view.rangeLabel ? `<span class="sub" style="margin-left:4px">${view.rangeLabel}</span>` : ''}
+        </div>` : '';
+      const busRoutesOnly = (view.routes || []).filter(r => String(r.route || '').toLowerCase() !== 'rail');
       const maxRouteTotal = busRoutesOnly.length ? Math.max(...busRoutesOnly.map(r => r.total)) : 1;
 
       const barsHtml = busRoutesOnly.map(r => {
@@ -3303,8 +3585,8 @@ function getVoted() {
         `;
       }).join('') || '<div class="sub">No baseline events logged yet.</div>';
 
-      const maxOpTotal = (a.operators && a.operators.length) ? Math.max(...a.operators.map(o => o.total)) : 1;
-      const opBarsHtml = (a.operators || []).map(o => {
+      const maxOpTotal = (view.operators && view.operators.length) ? Math.max(...view.operators.map(o => o.total)) : 1;
+      const opBarsHtml = (view.operators || []).map(o => {
         const gPct = Math.round((o.ghosts / maxOpTotal) * 100);
         const dPct = Math.round((o.delays / maxOpTotal) * 100);
         return `
@@ -3323,6 +3605,7 @@ function getVoted() {
 
       document.getElementById('analyticsView').innerHTML = `
         <div class="section-title">Maynooth service reliability summary (${t.total_evaluated} Scheduled Trips Evaluated)</div>
+        ${rangeBarHtml}
         <div class="kpi-grid">
           <div class="kpi-card">
             <div class="kpi-val" style="color:var(--green)">${t.otp_pct}%</div>
@@ -3338,18 +3621,18 @@ function getVoted() {
           </div>
           <div class="kpi-card">
             <div class="kpi-val" style="color:var(--amber)">${t.heavy_delays}</div>
-            <div class="kpi-lbl">Heavy Delays (10+ mins, trip-level)</div>
+            <div class="kpi-lbl">Heavy Delays (10+ mins)</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-val">${t.transfer_risks}</div>
-            <div class="kpi-lbl">Tight / Missed Train Transfers</div>
+            <div class="kpi-val">${view.transferVal}</div>
+            <div class="kpi-lbl">${view.transferLbl}</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-val" style="color:var(--green)">${t.crowd_total}</div>
             <div class="kpi-lbl">Commuter reports (${t.crowd_confirmed_ghosts} ${ghostWord} • ${t.crowd_gps_faults} ${faultWord} • ${fullReports} Full)</div>
           </div>
         </div>
-        <div class="sub" style="margin:6px 2px 12px">Trip-level KPIs come from daily_summary.csv. Raw alert cards count baseline_events.csv rows (incl. ${kinematicRaw} KINEMATIC_DELAY_HIDDEN heuristic rows).</div>
+        <div class="sub" style="margin:6px 2px 12px">Rates count each scheduled trip once. Raw ghost alerts count every logged warning event, so one troubled trip can appear more than once.${view.undatedNote}</div>
 
         <div class="section-title">Reliability by route (red = no-show/canceled, amber = 10m+ late)</div>
         <div class="chart-card">${barsHtml}</div>
@@ -3617,7 +3900,7 @@ function getVoted() {
       const totalGhosts = Number(t.silent_ghosts || 0) + Number(t.stalled_ghosts || 0) + Number(t.official_canceled || 0);
       if (impactEl) {
         impactEl.innerHTML = `
-          <span><strong>${t.total_evaluated || 0}</strong> trips monitored • <strong>${totalGhosts}</strong> no-shows or cancellations flagged</span>
+          <span><strong>${t.total_evaluated || 0}</strong> trips monitored (all-time) • <strong>${totalGhosts}</strong> no-shows or cancellations flagged</span>
           <span class="impact-verif-count">${t.crowd_total || 0} student verifications</span>
         `;
       }
@@ -3858,22 +4141,47 @@ function getVoted() {
         const rawVote = voted[vKey];
         const userVote = rawVote ? (typeof rawVote === 'string' ? rawVote : rawVote.verdict) : null;
         const voteTime = (rawVote && typeof rawVote === 'object' && rawVote.time) ? rawVote.time : null;
-        const arrivedDisabled = isCanceled ? 'disabled' : '';
-        const ghostDisabled = isTerminating ? 'disabled' : '';
-        const fullDisabled = (isCanceled || isTerminating) ? 'disabled' : '';
+        const nowMs = Date.now();
+        const minsVal = (b.mins_away !== null && b.mins_away !== undefined && b.mins_away !== '') ? Number(b.mins_away) : NaN;
+        const isTooEarly = (!userVote && b.status === 'SCHEDULED' && !b.has_gps && Number.isFinite(minsVal) && minsVal > 3);
+        const arrivedDisabled = (isCanceled || isTooEarly) ? 'disabled' : '';
+        const ghostDisabled = (isTerminating || isTooEarly) ? 'disabled' : '';
+        const fullDisabled = (isCanceled || isTerminating || isTooEarly) ? 'disabled' : '';
+        const earlyTip = 'Voting opens 3 min before due';
         const fullExpMs = Number(b.crowd.FULL_EXPIRES_AT || 0);
-        const fullActive = (fullExpMs > 0 && Date.now() > fullExpMs) ? 0 : Number(b.crowd.FULL_ACTIVE || 0);
-        const fullMinsLeft = fullExpMs > Date.now() ? Math.max(1, Math.ceil((fullExpMs - Date.now()) / 60000)) : 0;
+        const fullActive = (fullExpMs > 0 && nowMs > fullExpMs) ? 0 : Number(b.crowd.FULL_ACTIVE || 0);
+        const fullLastMs = Number(b.crowd.FULL_LAST_AT || 0);
+        const arrLastMs = Number(b.crowd.ARRIVED_LAST_AT || 0);
+        const arrActive = (arrLastMs > 0 && (nowMs - arrLastMs) <= 480000) ? Number(b.crowd.ARRIVED_ACTIVE || 0) : 0;
+        const fullAgeMins = (fullLastMs > 0 && nowMs >= fullLastMs) ? Math.floor((nowMs - fullLastMs) / 60000) : null;
+        const fullAgeTxt = fullAgeMins === null ? '' : (fullAgeMins < 1 ? 'just now' : `${fullAgeMins}m ago`);
+        const fullYou = (voteTime && userVote === 'FULL') ? ` (you at ${voteTime})` : '';
 
-        let crowdSummary = 'At the stop?';
+        let crowdSummary = isTooEarly ? earlyTip : 'At the stop?';
         const summaryParts = [];
-        if (b.crowd.ARRIVED > 0) {
-          const unit = b.crowd.ARRIVED === 1 ? 'commuter' : 'commuters';
-          summaryParts.push(`${b.crowd.ARRIVED} ${unit} confirmed arrived${voteTime && userVote === 'ARRIVED' ? ` (you at ${voteTime})` : ''}`);
-        }
-        if (fullActive > 0) {
-          const unit = fullActive === 1 ? 'commuter' : 'commuters';
-          summaryParts.push(`${fullActive} ${unit} reported full/drove past${fullMinsLeft ? ` (${fullMinsLeft}m left)` : ''}${voteTime && userVote === 'FULL' ? ` (you at ${voteTime})` : ''}`);
+        const boardAfterFull = (fullActive > 0 && fullLastMs > 0 && arrLastMs > fullLastMs);
+        const partialBoarding = (fullActive > 0 && arrActive > 0 && !boardAfterFull);
+
+        if (boardAfterFull) {
+          const agePart = fullAgeTxt ? ` (${fullAgeTxt})` : '';
+          summaryParts.push(`${fullActive} left behind earlier${agePart}, then ${arrActive} boarded - space may be opening up${fullYou}`);
+        } else if (partialBoarding) {
+          const agePart = fullAgeTxt ? `, ${fullAgeTxt}` : '';
+          summaryParts.push(`Partial boarding (${arrActive} on, ${fullActive} left behind${agePart}) - tight squeeze${fullYou}`);
+        } else {
+          if (b.crowd.ARRIVED > 0) {
+            const unit = b.crowd.ARRIVED === 1 ? 'commuter' : 'commuters';
+            summaryParts.push(`${b.crowd.ARRIVED} ${unit} confirmed arrived${voteTime && userVote === 'ARRIVED' ? ` (you at ${voteTime})` : ''}`);
+          }
+          if (fullActive > 0) {
+            const repWord = fullActive === 1 ? 'report' : 'reports';
+            const agePart = fullAgeTxt ? `, ${fullAgeTxt}` : '';
+            if (fullActive >= 2) {
+              summaryParts.push(`Likely full / passing stops (${fullActive} ${repWord}${agePart}) - still worth flagging${fullYou}`);
+            } else {
+              summaryParts.push(`Possible pass-up (${fullActive} ${repWord}${agePart}) - still try flagging${fullYou}`);
+            }
+          }
         }
         if (b.crowd.GHOST > 0) {
           const unit = b.crowd.GHOST === 1 ? 'commuter' : 'commuters';
@@ -3915,9 +4223,9 @@ function getVoted() {
             <div class="verify-bar" onclick="event.stopPropagation()">
               <span class="verify-label">${crowdSummary}</span>
               <div class="verify-pills">
-                <button class="btn btn-ok ${userVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${arrivedDisabled} title="${userVote === 'ARRIVED' ? 'Tap again to undo' : (userVote ? 'Tap to switch to Arrived' : '')}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','ARRIVED')">${userVote === 'ARRIVED' ? '✓ ' : ''}Arrived (${b.crowd.ARRIVED})</button>
-                <button class="btn ${userVote === 'FULL' ? 'btn-voted btn-pop' : ''}" ${fullDisabled} style="border-color:rgba(245,158,11,.55);color:var(--amber)" title="${userVote === 'FULL' ? 'Tap again to undo' : (userVote ? 'Tap to switch to Full / Drove past' : 'Expires from live card after 15 mins')}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','FULL')">${userVote === 'FULL' ? '✓ ' : ''}Full / Passed (${fullActive})</button>
-                <button class="btn btn-bad ${userVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${ghostDisabled} title="${userVote === 'GHOST' ? 'Tap again to undo' : (userVote ? 'Tap to switch to No-show' : '')}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','GHOST')">${userVote === 'GHOST' ? '✓ ' : ''}No-show (${b.crowd.GHOST})</button>
+                <button class="btn btn-ok ${userVote === 'ARRIVED' ? 'btn-voted btn-pop' : ''}" ${arrivedDisabled} title="${isTooEarly ? earlyTip : (userVote === 'ARRIVED' ? 'Tap again to undo' : (userVote ? 'Tap to switch to Arrived' : ''))}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','ARRIVED')">${userVote === 'ARRIVED' ? '✓ ' : ''}Arrived (${b.crowd.ARRIVED})</button>
+                <button class="btn ${userVote === 'FULL' ? 'btn-voted btn-pop' : ''}" ${fullDisabled} style="background:rgba(245,158,11,.12);border-color:rgba(245,158,11,.55);color:var(--amber)${fullDisabled ? ';opacity:0.45;cursor:not-allowed' : ''}" title="${isTooEarly ? earlyTip : (userVote === 'FULL' ? 'Tap again to undo' : (userVote ? 'Tap to switch to Left behind' : 'Tap if you could not board or the bus drove past (live note fades after 8 min)'))}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','FULL')">${userVote === 'FULL' ? '✓ ' : ''}Left behind (${fullActive})</button>
+                <button class="btn btn-bad ${userVote === 'GHOST' ? 'btn-voted btn-pop' : ''}" ${ghostDisabled} title="${isTooEarly ? earlyTip : (userVote === 'GHOST' ? 'Tap again to undo' : (userVote ? 'Tap to switch to No-show' : ''))}" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','GHOST')">${userVote === 'GHOST' ? '✓ ' : ''}No-show (${b.crowd.GHOST})</button>
                 ${userVote ? `<button type="button" class="btn btn-undo" onclick="sendVerify('${b.trip_id}','${b.service_date}','${b.route}',decodeURIComponent('${encodeURIComponent(b.stop_name || '')}'),'${b.status || ''}','UNDO')">Undo</button>` : ''}
               </div>
             </div>
@@ -3967,7 +4275,7 @@ function getVoted() {
         }
       } catch (e) {
         connectionErrorActive = true;
-        document.getElementById('statusLine').textContent = 'Connection error — retrying...';
+        document.getElementById('statusLine').textContent = 'Connection error - retrying...';
       }
     }
 
@@ -4838,19 +5146,21 @@ def api_verify():
         tally = CROWD_TALLY.setdefault(key, {"ARRIVED": 0, "GHOST": 0, "FULL": 0})
         now_epoch = now.timestamp()
         cutoff_epoch = now_epoch - _FULL_EXPIRY_SECS
-        if key in CROWD_FULL_TIMES:
-            kept_times = [t for t in CROWD_FULL_TIMES[key] if t >= cutoff_epoch]
-            if kept_times:
-                CROWD_FULL_TIMES[key] = kept_times
-            else:
-                CROWD_FULL_TIMES.pop(key, None)
+        for _tmap in (CROWD_FULL_TIMES, CROWD_ARRIVED_TIMES):
+            if key in _tmap:
+                kept_times = [t for t in _tmap[key] if t >= cutoff_epoch]
+                if kept_times:
+                    _tmap[key] = kept_times
+                else:
+                    _tmap.pop(key, None)
         if verdict == "UNDO":
             if tally[prev_verdict] > 0:
                 tally[prev_verdict] -= 1
-                if prev_verdict == "FULL" and CROWD_FULL_TIMES.get(key):
-                    CROWD_FULL_TIMES[key].pop()
-                    if not CROWD_FULL_TIMES[key]:
-                        CROWD_FULL_TIMES.pop(key, None)
+                _undo_map = CROWD_FULL_TIMES if prev_verdict == "FULL" else (CROWD_ARRIVED_TIMES if prev_verdict == "ARRIVED" else None)
+                if _undo_map is not None and _undo_map.get(key):
+                    _undo_map[key].pop()
+                    if not _undo_map[key]:
+                        _undo_map.pop(key, None)
                 delta = -1
                 rows_to_log.append({
                     "logged_at": ts,
@@ -4864,10 +5174,11 @@ def api_verify():
         else:
             if prev_verdict and prev_verdict != verdict and tally[prev_verdict] > 0:
                 tally[prev_verdict] -= 1
-                if prev_verdict == "FULL" and CROWD_FULL_TIMES.get(key):
-                    CROWD_FULL_TIMES[key].pop()
-                    if not CROWD_FULL_TIMES[key]:
-                        CROWD_FULL_TIMES.pop(key, None)
+                _undo_map = CROWD_FULL_TIMES if prev_verdict == "FULL" else (CROWD_ARRIVED_TIMES if prev_verdict == "ARRIVED" else None)
+                if _undo_map is not None and _undo_map.get(key):
+                    _undo_map[key].pop()
+                    if not _undo_map[key]:
+                        _undo_map.pop(key, None)
                 delta -= 1
                 rows_to_log.append({
                     "logged_at": ts,
@@ -4881,6 +5192,8 @@ def api_verify():
             tally[verdict] += 1
             if verdict == "FULL":
                 CROWD_FULL_TIMES.setdefault(key, []).append(now_epoch)
+            elif verdict == "ARRIVED":
+                CROWD_ARRIVED_TIMES.setdefault(key, []).append(now_epoch)
             delta += 1
             rows_to_log.append({
                 "logged_at": ts,
