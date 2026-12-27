@@ -393,11 +393,17 @@ def load_initial_state():
                     row.get("route", "Unknown"),
                     row.get("operator", "") or "Unlabeled",
                 )
+                raw_gtfs = str(row.get("gtfs_rt_expected", "True")).lower() == "true"
+                raw_eval = int(row.get("total_evaluated", 0) or 0)
+                raw_gh = int(row.get("ghost_or_cancel", 0) or 0)
+                raw_dl = int(row.get("heavy_delays", 0) or 0)
                 SUMMARY_STATE[s_key] = {
-                    "gtfs_rt_expected": str(row.get("gtfs_rt_expected", "True")).lower() == "true",
-                    "total_evaluated": int(row.get("total_evaluated", 0) or 0),
-                    "ghost_or_cancel": int(row.get("ghost_or_cancel", 0) or 0),
-                    "heavy_delays": int(row.get("heavy_delays", 0) or 0),
+                    "gtfs_rt_expected": raw_gtfs,
+                    "total_evaluated": raw_eval,
+                    "ghost_or_cancel": raw_gh,
+                    "heavy_delays": raw_dl,
+                    "updated_at": (row.get("updated_at") or "").strip(),
+                    "_last_sig": (raw_gtfs, raw_eval, raw_gh, raw_dl),
                     "restored_on_boot": True,
                 }
 
@@ -419,7 +425,7 @@ def append_csv_safe(path: Path, default_fieldnames: list[str], row: dict):
 
         filtered_row = {k: row.get(k, "") for k in fieldnames}
         with path.open("a", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer = csv.DictWriter(f, fieldnames=fieldnames, lineterminator="\n")
             if not file_exists:
                 writer.writeheader()
             writer.writerow(filtered_row)
@@ -433,8 +439,10 @@ def flush_daily_summary(now: datetime):
         "total_evaluated", "ghost_or_cancel", "heavy_delays",
         "clean_trips", "ghost_rate_pct", "otp_pct", "updated_at"
     ]
+    now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     rows = []
     for (s_date, rt, op), st in sorted(SUMMARY_STATE.items()):
+        gtfs_exp = bool(st.get("gtfs_rt_expected", True))
         total_eval = max(
             int(st.get("total_evaluated", 0)),
             int(st.get("ghost_or_cancel", 0)) + int(st.get("heavy_delays", 0)),
@@ -444,25 +452,33 @@ def flush_daily_summary(now: datetime):
         clean = max(0, total_eval - ghosts - delays)
         ghost_pct = round((ghosts / total_eval) * 100, 1) if total_eval > 0 else 0.0
         otp_pct = round((clean / total_eval) * 100, 1) if total_eval > 0 else 0.0
+        cur_sig = (gtfs_exp, total_eval, ghosts, delays)
+        prev_upd = (st.get("updated_at") or "").strip()
+        if prev_upd and st.get("_last_sig") == cur_sig:
+            row_updated_at = prev_upd
+        else:
+            row_updated_at = now_str
+            st["updated_at"] = row_updated_at
+            st["_last_sig"] = cur_sig
         rows.append({
             "service_date": s_date,
             "route": rt,
             "operator": op,
-            "gtfs_rt_expected": st.get("gtfs_rt_expected", True),
+            "gtfs_rt_expected": gtfs_exp,
             "total_evaluated": total_eval,
             "ghost_or_cancel": ghosts,
             "heavy_delays": delays,
             "clean_trips": clean,
             "ghost_rate_pct": ghost_pct,
             "otp_pct": otp_pct,
-            "updated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "updated_at": row_updated_at,
         })
 
     with CSV_LOCK:
         SUMMARY_CSV.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = SUMMARY_CSV.with_suffix(".csv.tmp")
         with tmp_path.open("w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer = csv.DictWriter(f, fieldnames=fieldnames, lineterminator="\n")
             writer.writeheader()
             writer.writerows(rows)
         os.replace(tmp_path, SUMMARY_CSV)

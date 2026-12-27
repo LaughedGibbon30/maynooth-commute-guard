@@ -1,7 +1,9 @@
-﻿.env
+.env
 .venv/
 gtfs_static/
 __pycache__/
 *.pyc
 qa_screenshots/
 *.bak*
+data_bak_*/
+data_clean/
